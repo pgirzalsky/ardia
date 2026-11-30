@@ -19,6 +19,7 @@ import { buttonMotion, usePressScaleMotion } from "../ui/motion";
 import { useProfileHold, useProfileTarget } from "../sidebar/DragProvider";
 import { useSidebarTokens } from "../sidebar/tokens";
 import { useDotReorder } from "./useDotReorder";
+import { dotsRowLeftInset } from "./dotsRow";
 
 export const profileDotsHeight = () => profileSwitcher.height;
 const SIDE_ROOM = layout.sidebarInset;
@@ -36,9 +37,11 @@ export function ProfileDots({ windowId, width, besideDownloads }: { windowId: st
   const saved = useProfileRecords(useShallow((profiles) => ids.map((id) => switcherIconOf(profiles[id]))));
   const icons = switcherIcons(saved, width - 2 * (besideDownloads ? sideRoomBesideDownloads() : SIDE_ROOM));
   const { pages, pager } = usePagerPages(windowId);
-  const reorder = useDotReorder(ids, ids.map((_, i) => switcherCellWidth(icons[i] ?? null)));
+  const cells = ids.map((_, i) => switcherCellWidth(icons[i] ?? null));
+  const reorder = useDotReorder(ids, cells);
+  const rowWidth = cells.reduce((sum, cell) => sum + cell, 0);
   return (
-    <View style={{ height: profileDotsHeight(), alignItems: "center" }}>
+    <View style={{ height: profileDotsHeight(), alignItems: "center", paddingLeft: besideDownloads ? dotsRowLeftInset(width, rowWidth, sideRoomBesideDownloads()) : 0 }}>
       <View style={{ marginTop: (profileDotsHeight() - 3 - profileSwitcher.band) / 2, height: profileSwitcher.band, flexDirection: "row" }}>
         {ids.map((id, i) => (
           <Dot
