@@ -194,7 +194,7 @@ step="building the app"
 cd apps/browser
 xcodebuild -workspace macos/Ardia.xcworkspace -scheme Ardia-macOS -derivedDataPath build-release \
   -destination 'platform=macOS,arch=arm64' -quiet -configuration Release -xcconfig macos/AdHoc.xcconfig \
-  PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID" CURRENT_PROJECT_VERSION="$build"
+  ARCHS=arm64 ONLY_ACTIVE_ARCH=YES PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID" CURRENT_PROJECT_VERSION="$build"
 
 step="packaging the app"
 src=build-release/Build/Products/Release/Ardia.app
