@@ -102,7 +102,7 @@ block() {
 sync_upstream() {
   step="finding the latest upstream release"
   git_source remote get-url upstream >/dev/null 2>&1 || git_source remote add upstream "https://github.com/$UPSTREAM.git"
-  tag=$(gh api "repos/$UPSTREAM/releases?per_page=30" --jq '[.[] | select(.draft | not) | select(.tag_name | test(env.TAG_PATTERN))][0].tag_name')
+  tag=$(gh api "repos/$UPSTREAM/releases?per_page=30" --jq '[.[] | select(.draft | not) | select(.prerelease | not) | select(.tag_name | test(env.TAG_PATTERN))][0].tag_name')
   [ -n "$tag" ] || { echo "no upstream release found"; return 0; }
   step="fetching upstream $tag"
   git_source fetch -q --no-tags upstream "+refs/tags/$tag:refs/tags/upstream-$tag"
