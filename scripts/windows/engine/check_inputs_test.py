@@ -32,10 +32,6 @@ class AcceptTest(unittest.TestCase):
         shutil.copytree(os.path.join(REPO, 'engine'), os.path.join(self.root, 'engine'), symlinks=True)
         shutil.copytree(HERE, os.path.join(self.root, 'scripts', 'windows', 'engine'), symlinks=True,
                         ignore=shutil.ignore_patterns('__pycache__'))
-        app = os.path.join(self.root, 'apps', 'browser', 'windows', 'Ardia')
-        os.makedirs(app)
-        for name in ('EngineApi.h', 'Ardia.ico'):
-            shutil.copyfile(os.path.join(REPO, 'apps', 'browser', 'windows', 'Ardia', name), os.path.join(app, name))
         for game in ('offline-game', 'offline-game-pipeline'):
             shutil.copytree(os.path.join(REPO, 'apps', 'browser', 'assets', game),
                             os.path.join(self.root, 'apps', 'browser', 'assets', game))
@@ -121,7 +117,7 @@ class AcceptTest(unittest.TestCase):
         before = self.accepted()
         self.declare(lambda declared: declared.update(
             trees=[tree for tree in declared['trees'] if tree != 'scripts/windows/engine'] + ['scripts/windows/engine/src'],
-            files=declared['files'] + ['scripts/windows/engine/ardia-layer-win.patch'],
+            files=declared['files'] + ['scripts/windows/engine/accepted-patches.txt'],
             excluded=['engine/patches/build/tests'], excluded_patterns=[]))
         result = self.accept()
         self.assertNotEqual(result.returncode, 0)
@@ -136,6 +132,32 @@ class AcceptTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('the Windows build reads engine/chromium/src/chrome/browser/ardia/BUILD.gn, which the Windows key does not hash',
                       result.stdout)
+
+    def test_the_test_trees_a_layer_copy_carries_stay_out_of_the_windows_key(self):
+        paths = subprocess.run([os.path.join(self.root, 'engine', 'engine-key.sh'), '--platform', 'win', '--paths'],
+                               capture_output=True, text=True, cwd=self.root)
+        self.assertEqual(paths.returncode, 0, paths.stderr)
+        for tree in ('engine/chromium/src/chrome/browser/ardia/tests', 'scripts/windows/engine/tests'):
+            self.assertIn(f':(exclude,glob){tree}/**', paths.stdout.split('\n'))
+        result = self.accept()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn('chrome/browser/ardia/tests/', result.stdout)
+
+    def test_reading_a_test_path_outside_a_whole_layer_copy_is_refused(self):
+        test = 'engine/chromium/src/chrome/browser/ardia/tests/test_linux_port.py'
+        self.edit('scripts/windows/engine/series_win.py', 'def launch_switches_source():\n',
+                  f'def launch_switches_source():\n    open(os.path.join(REPO, "{test}")).close()\n')
+        result = self.accept()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(f'the Windows build reads {test}, which the Windows key does not hash', result.stdout)
+
+    def test_a_source_windows_compiles_that_a_test_path_names_is_refused(self):
+        with open(os.path.join(self.root, 'engine', 'engine-key.test-paths'), 'a') as f:
+            f.write('engine/chromium/src/chrome/browser/ardia/ac_autofill.cc\n')
+        result = self.accept()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('engine/chromium/src/chrome/browser/ardia/BUILD.gn names engine/chromium/src/chrome/browser/ardia/ac_autofill.cc, '
+                      'which engine/engine-key.test-paths leaves out of every engine key', result.stdout)
 
     def test_an_exclusion_spelled_with_dot_is_judged_as_the_key_reads_it(self):
         self.declare(lambda declared: declared['excluded'].append('./scripts/windows/engine/src'))
@@ -197,30 +219,29 @@ class AcceptTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertNotIn('chromium-helium-branding.patch', self.accepted()['accepted-patches.txt'].decode().split())
 
-    def test_a_linux_line_series_win_takes_reaches_windows_at_its_place(self):
-        self.edit('scripts/windows/engine/series-win', 'take chromium-linux-page-status.patch\n', '')
+    def test_a_linux_line_that_names_win_reaches_windows_at_its_place(self):
+        self.edit('engine/patches/series', 'chromium chromium-linux-page-status.patch linux,win\n',
+                  'chromium chromium-linux-page-status.patch linux\n')
         result = self.accept()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         without = self.accepted()['accepted-patches.txt'].decode().split()
         self.assertNotIn('chromium-linux-page-status.patch', without)
-        self.edit('scripts/windows/engine/series-win', 'take chromium-linux-wheel-zoom.patch\n',
-                  'take chromium-linux-wheel-zoom.patch\ntake chromium-linux-page-status.patch\n')
+        self.edit('engine/patches/series', 'chromium chromium-linux-page-status.patch linux\n',
+                  'chromium chromium-linux-page-status.patch linux,win\n')
         result = self.accept()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         taken = self.accepted()['accepted-patches.txt'].decode().split()
         self.assertEqual(taken.index('chromium-linux-page-status.patch') + 1, taken.index('chromium-linux-wheel-zoom.patch'))
 
-    def test_a_take_that_names_no_linux_line_is_refused(self):
-        for line, error in (('take chromium-linux-no-such.patch\n', 'names no `chromium` line'),
-                            ('take chromium-helium-branding.patch\n', 'Windows applies already'),
-                            ('take chromium-mac-secure-input-window-focus.patch\n', 'both taken and skipped')):
+    def test_a_skip_or_take_line_in_series_win_is_refused(self):
+        for line in ('skip chromium-embedder-discard-veto.patch\n', 'take chromium-linux-page-status.patch\n'):
             with self.subTest(line=line):
                 before = self.accepted()
-                self.edit('scripts/windows/engine/series-win', 'skip chromium-embedder-discard-veto.patch\n',
-                          'skip chromium-embedder-discard-veto.patch\n' + line)
+                self.edit('scripts/windows/engine/series-win', 'chromium chromium-win-rtl-unittest-domsub.patch\n',
+                          line + 'chromium chromium-win-rtl-unittest-domsub.patch\n')
                 result = self.accept()
                 self.assertNotEqual(result.returncode, 0)
-                self.assertIn(error, result.stdout)
+                self.assertIn('expected a `chromium` or `layer` line', result.stdout)
                 self.assertEqual(self.accepted(), before)
                 self.edit('scripts/windows/engine/series-win', line, '')
 
@@ -241,12 +262,12 @@ class SelectorTest(unittest.TestCase):
         import series_win
         cls.build = series_win
 
-    def test_series_lines_take_all_mac_and_win_lines(self):
+    def test_series_lines_take_all_and_win_lines(self):
         text = ''.join(f'chromium {name}.patch {tag}\n'.replace(' all\n', '\n') for name, tag in (
             ('shared', 'all'), ('mac', 'mac'), ('linux', 'linux'), ('win', 'win'), ('desktop', 'linux,win'),
             ('posix', 'mac,linux'), ('every', 'mac,linux,win')))
         self.assertEqual(self.build.series_lines(text, 'series'),
-                         ['shared.patch', 'mac.patch', 'win.patch', 'desktop.patch', 'posix.patch', 'every.patch'])
+                         ['shared.patch', 'win.patch', 'desktop.patch', 'every.patch'])
         self.assertEqual(len(self.build.series_lines(text, 'series', self.build.SERIES_TAGS)), 7)
 
     def test_series_lines_refuse_a_selector_they_cannot_read(self):

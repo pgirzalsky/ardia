@@ -14,6 +14,8 @@ type DownloadsNative = {
   delete?(uri: string): Promise<boolean>;
   deleteAll?(): Promise<number>;
   preview?(uri: string): Promise<boolean>;
+  openNotified?(id: string): Promise<boolean>;
+  dismissNotices?(ids: string[]): Promise<void>;
   share?(uri: string): Promise<boolean>;
   handOffAppUpdate?(url: string, title: string): Promise<unknown>;
   appUpdateStatus?(id: string): Promise<unknown>;
@@ -25,6 +27,8 @@ type DownloadsNative = {
   takeInstallStatus?(): unknown;
   notifyUpdateReady?(fileName: string, title: string, text: string): Promise<boolean>;
   askForUpdateNotifications?(): Promise<void>;
+  askForDownloadNotifications?(): Promise<boolean>;
+  downloadNotificationsShown?(): boolean;
   discardAppUpdate?(id: string): Promise<boolean>;
   canInstallPackages?(): boolean;
   openInstallPermission?(): Promise<boolean>;
@@ -45,6 +49,8 @@ export const downloads = {
   delete: (uri: string): Promise<boolean> => native().delete?.(uri) ?? Promise.resolve(false),
   deleteAll: (): Promise<number> => native().deleteAll?.() ?? Promise.resolve(0),
   preview: (uri: string): Promise<boolean> => native().preview?.(uri) ?? Promise.resolve(false),
+  openNotified: (id: string): Promise<boolean> => native().openNotified?.(id) ?? Promise.resolve(false),
+  dismissNotices: (ids: readonly string[]): Promise<void> => native().dismissNotices?.([...ids]) ?? Promise.resolve(),
   share: (uri: string): Promise<boolean> => native().share?.(uri) ?? native().open(uri),
   handsOffAppUpdates: (): boolean => typeof native().handOffAppUpdate === "function",
   handOffAppUpdate: (url: string, title: string): Promise<unknown> => native().handOffAppUpdate?.(url, title) ?? Promise.resolve({ handoff: "unavailable" }),
@@ -58,6 +64,8 @@ export const downloads = {
   addInstallStatusListener: (listener: (event: unknown) => void): Subscription => native().addListener("onAppUpdateInstallStatus", listener),
   notifyUpdateReady: (fileName: string, title: string, text: string): Promise<boolean> => native().notifyUpdateReady?.(fileName, title, text) ?? Promise.resolve(false),
   askForUpdateNotifications: (): Promise<void> => native().askForUpdateNotifications?.() ?? Promise.resolve(),
+  askForDownloadNotifications: (): Promise<boolean> => native().askForDownloadNotifications?.() ?? Promise.resolve(false),
+  downloadNotificationsShown: (): boolean => native().downloadNotificationsShown?.() ?? false,
   discardAppUpdate: (id: string): Promise<boolean> => native().discardAppUpdate?.(id) ?? Promise.resolve(false),
   canInstallPackages: (): boolean => native().canInstallPackages?.() ?? false,
   openInstallPermission: (): Promise<boolean> => native().openInstallPermission?.() ?? Promise.resolve(false),

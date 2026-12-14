@@ -35,14 +35,13 @@ import { addList, applyMyFilters, openFromSettings, removeList, resetLists, setL
 import { popSettings, pushSettings, settingsRouteKey, type SettingsRoute } from "../../state/settings/nav";
 import { FILTER_LIST_ADDRESS, filterListAddress, formatNumber, listFacts, listIsBusy, listsStatus, listStatus, listsText, listUpdatedAt, myFiltersCount, myFiltersSummary, resetMessage, rulesText } from "../../state/settings/settingsRules";
 import { PasteAction, SYSTEM_PASTE_SIZE } from "../sync/SyncPage";
-import { FilterTextEditor, legibleInk, modifierList, navigationBarBackButtonHidden, neverBounces, settingsChrome, settingsLayout, settingsPage, settingsSwitchStyle } from "../ui";
-import { haptics } from "../../state/app/haptics";
+import { bouncesWhenLong, FilterTextEditor, legibleInk, modifierList, navigationBarBackButtonHidden, neverBounces, settingsChrome, settingsLayout, settingsPage, settingsSwitchStyle } from "../ui";
 import { ExpoBusyButton, ExpoBusyToolbarAction, ExpoHero } from "./ExpoSettingsParts";
 import { actionWords, blockingWords, dismissWords } from "../../lib/sharedWords";
 
 const FILL = Number.MAX_SAFE_INTEGER;
 
-export const TRUSTED_SITES_EMPTY = { title: "No Trusted Sites", message: `Sites where you turn off ${blockingWords.blockAdsAndTrackers} in the page menu show up here.` } as const;
+export const TRUSTED_SITES_EMPTY = { title: "No Trusted Sites", message: `Sites where you turn off ${blockingWords.contentBlockers} in the page menu show up here.` } as const;
 const SECONDARY = { type: "hierarchical", style: "secondary" } as const;
 const BLUE = PlatformColor("systemBlue");
 
@@ -282,7 +281,7 @@ export function ExpoTrustedSitesPage() {
   }
   return (
     <Toolbar>
-      <List modifiers={modifierList(...page, settingsChrome(), neverBounces(), environment("editMode", editing ? "active" : "inactive"))}>
+      <List modifiers={modifierList(...page, settingsChrome(), bouncesWhenLong(), environment("editMode", editing ? "active" : "inactive"))}>
         <Section>
           <List.ForEach onDelete={(indices) => indices.forEach((index) => hosts[index] && trustSite(hosts[index], false))}>
             {hosts.map((host) => (
@@ -320,7 +319,6 @@ export function ExpoMyFiltersPage() {
     applyingNow.current = false;
     setApplying(false);
     setDraft(null);
-    haptics.success();
   };
   return (
     <Toolbar>

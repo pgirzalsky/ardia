@@ -18,7 +18,9 @@
 #include "ardia/win/main.h"
 #include "ardia/win/page_links.h"
 #include "ardia/win/private_sessions.h"
+#include "ardia/win/profile_ops.h"
 #include "ardia/win/profiles.h"
+#include "ardia/win/region_shape.h"
 #include "ardia/win/renderer_efficiency.h"
 #include "ardia/win/tab_calls.h"
 #include "ardia/win/tab_events.h"
@@ -31,6 +33,7 @@
 #include "base/strings/utf_string_conversions.h"
 #include "base/task/single_thread_task_runner.h"
 #include "base/time/time.h"
+#include "base/win/windows_version.h"
 #include "chrome/browser/browser_process.h"
 #include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/profiles/profile_manager.h"
@@ -80,6 +83,7 @@ constexpr base::TimeDelta kOfferDeadline = base::Seconds(30);
 constexpr base::TimeDelta kTestOfferDeadline = base::Seconds(4);
 constexpr UINT_PTR kParentSubclass = 0xA2D1A;
 constexpr UINT_PTR kPageSubclass = 0xA2D1B;
+constexpr int kRoundedWindowCorner = 8;
 
 base::DictValue Ok() {
   base::DictValue result;
@@ -214,22 +218,99 @@ int Scaled(double value, double scale) {
   return static_cast<int>(std::lround(value * scale));
 }
 
+HRGN RegionOf(const std::vector<region_shape::Row>& rows,
+              int left,
+              int top,
+              int right,
+              int bottom) {
+  if (rows.empty()) {
+    return ::CreateRectRgn(0, 0, 0, 0);
+  }
+  std::vector<char> data(sizeof(RGNDATAHEADER) + rows.size() * sizeof(RECT));
+  RGNDATA* region = reinterpret_cast<RGNDATA*>(data.data());
+  region->rdh.dwSize = sizeof(RGNDATAHEADER);
+  region->rdh.iType = RDH_RECTANGLES;
+  region->rdh.nCount = static_cast<DWORD>(rows.size());
+  region->rdh.nRgnSize = static_cast<DWORD>(rows.size() * sizeof(RECT));
+  region->rdh.rcBound = {left, top, right, bottom};
+  RECT* rects = reinterpret_cast<RECT*>(region->Buffer);
+  for (size_t index = 0; index < rows.size(); ++index) {
+    const region_shape::Row& row = rows[index];
+    rects[index] = {row.left, row.top, row.right, row.bottom};
+  }
+  HRGN made =
+      ::ExtCreateRegion(nullptr, static_cast<DWORD>(data.size()), region);
+  return made ? made : ::CreateRectRgn(left, top, right, bottom);
+}
+
+HRGN RoundedRegion(int left, int top, int right, int bottom, int radius) {
+  return RegionOf(region_shape::RoundedRows(left, top, right, bottom, radius),
+                  left, top, right, bottom);
+}
+
+bool IsArranged(HWND window) {
+  using IsWindowArrangedFunction = BOOL(WINAPI*)(HWND);
+  static const IsWindowArrangedFunction arranged =
+      reinterpret_cast<IsWindowArrangedFunction>(::GetProcAddress(
+          ::GetModuleHandleW(L"user32.dll"), "IsWindowArranged"));
+  return arranged && arranged(window);
+}
+
+bool FillsItsMonitor(HWND window) {
+  RECT bounds;
+  MONITORINFO monitor = {};
+  monitor.cbSize = sizeof(monitor);
+  return ::GetWindowRect(window, &bounds) &&
+         ::GetMonitorInfoW(
+             ::MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor) &&
+         ::EqualRect(&bounds, &monitor.rcMonitor);
+}
+
+int WindowCornerRadius(HWND parent) {
+  if (base::win::GetVersion() < base::win::Version::WIN11 ||
+      ::IsZoomed(parent) || ::IsIconic(parent) || IsArranged(parent) ||
+      FillsItsMonitor(parent)) {
+    return 0;
+  }
+  DWM_WINDOW_CORNER_PREFERENCE preference = DWMWCP_DEFAULT;
+  if (SUCCEEDED(::DwmGetWindowAttribute(parent, DWMWA_WINDOW_CORNER_PREFERENCE,
+                                        &preference, sizeof(preference))) &&
+      preference == DWMWCP_DONOTROUND) {
+    return 0;
+  }
+  return ::MulDiv(kRoundedWindowCorner, ::GetDpiForWindow(parent),
+                  USER_DEFAULT_SCREEN_DPI);
+}
+
+region_shape::Corners PageCorners(HWND parent,
+                                  int x,
+                                  int y,
+                                  int width,
+                                  int height,
+                                  int radius) {
+  RECT client = {};
+  ::GetClientRect(parent, &client);
+  return region_shape::AtLeast(
+      region_shape::WindowCorners(x, y, width, height, client.right,
+                                  client.bottom, WindowCornerRadius(parent)),
+      radius);
+}
+
 void Shape(HWND window,
            int x,
            int y,
            int width,
            int height,
-           int radius,
+           const region_shape::Corners& corners,
            const base::ListValue* holes,
            double scale) {
-  if (radius <= 0 && (!holes || holes->empty())) {
+  if (corners.IsSquare() && (!holes || holes->empty())) {
     ::SetWindowRgn(window, nullptr, TRUE);
     return;
   }
-  HRGN region = radius > 0
-                    ? ::CreateRoundRectRgn(0, 0, width + 1, height + 1,
-                                           radius * 2, radius * 2)
-                    : ::CreateRectRgn(0, 0, width, height);
+  HRGN region =
+      RegionOf(region_shape::CorneredRows(0, 0, width, height, corners), 0, 0,
+               width, height);
   if (holes) {
     for (const base::Value& entry : *holes) {
       const base::ListValue* hole = entry.GetIfList();
@@ -248,12 +329,8 @@ void Shape(HWND window,
       const int cut_top = Scaled(top, scale) - y;
       const int cut_right = Scaled(left + wide, scale) - x;
       const int cut_bottom = Scaled(top + high, scale) - y;
-      HRGN cut = round > 0
-                     ? ::CreateRoundRectRgn(cut_left, cut_top, cut_right + 1,
-                                            cut_bottom + 1, round * 2,
-                                            round * 2)
-                     : ::CreateRectRgn(cut_left, cut_top, cut_right,
-                                       cut_bottom);
+      HRGN cut =
+          RoundedRegion(cut_left, cut_top, cut_right, cut_bottom, round);
       ::CombineRgn(region, region, cut, RGN_DIFF);
       ::DeleteObject(cut);
     }
@@ -357,6 +434,10 @@ void Host::Call(const std::string& verb,
     CreateTab(std::move(args), window, std::move(reply));
     return;
   }
+  if (verb == "profile.op") {
+    RunProfileOp(std::move(args), std::move(reply));
+    return;
+  }
   if (verb == "tab.call") {
     content::WebContents* contents = Find(Text(args, "key"));
     if (!contents) {
@@ -445,17 +526,7 @@ bool Host::Keeps(const BrowserWindowInterface* browser) const {
   return false;
 }
 
-int Host::BrowsersOf(Profile* profile) const {
-  int count = 0;
-  GlobalBrowserCollection::GetInstance()->ForEach(
-      [&](BrowserWindowInterface* browser) {
-        count += browser->GetProfile() == profile;
-        return true;
-      });
-  return count;
-}
-
-int Host::CloseBrowsersOf(Profile* profile) {
+void Host::CloseBrowsersOf(Profile* profile) {
   std::vector<base::WeakPtr<BrowserWindowInterface>> found;
   GlobalBrowserCollection::GetInstance()->ForEach(
       [&](BrowserWindowInterface* browser) {
@@ -492,7 +563,6 @@ int Host::CloseBrowsersOf(Profile* profile) {
         true);
     browser->GetWindow()->Close();
   }
-  return static_cast<int>(found.size());
 }
 
 void Host::ForgetProfile(Profile* profile) {
@@ -598,8 +668,12 @@ void Host::CreateTabInProfile(std::string key,
                               HWND parent,
                               Reply reply,
                               Profile* profile) {
-  if (!profile || !::IsWindow(parent)) {
+  if (!profile) {
     std::move(reply).Run(Error("the profile did not load"));
+    return;
+  }
+  if (!::IsWindow(parent)) {
+    std::move(reply).Run(Error("the window closed"));
     return;
   }
   profile_names_[profile] = profile_name;
@@ -707,7 +781,8 @@ base::DictValue Host::ShowTab(const base::DictValue& args, HWND parent) {
   hosted.place = gfx::Rect(x, y, width, height);
   Place(window, hosted);
   Shape(window, x, y, width, height,
-        Scaled(args.FindDouble("radius").value_or(0), scale),
+        PageCorners(parent, x, y, width, height,
+                    Scaled(args.FindDouble("radius").value_or(0), scale)),
         args.FindList("holes"), scale);
   if (!::IsWindowVisible(window)) {
     browser->GetWindow()->ShowInactive();
@@ -931,6 +1006,7 @@ base::DictValue Host::Info() {
     wanted.Append(entry.second);
   }
   result.Set("keyboardWanted", std::move(wanted));
+  result.Set("reportsQuitCancelled", true);
   return result;
 }
 

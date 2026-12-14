@@ -31,18 +31,19 @@ test("Done has one owner: Settings, Archive, Library and Spaces take it from the
   }
 });
 
-test("the blocking label has one owner, which the Trusted Sites explanation and all three page menus read", () => {
-  assert.equal(blockingWords.blockAdsAndTrackers, "Block Ads and Trackers");
+test("the per-site blocking switch is named for everything it turns off, with one owner that the Trusted Sites explanation and all three page menus read", () => {
+  assert.equal(blockingWords.contentBlockers, "Content Blockers");
   for (const path of ["components/settings/ExpoBlockingPages.tsx", "components/browsing/PageMenuWords.tsx", "components/browsing/PageMenu.tsx", "components/browsing/MaterialPageMenu.tsx"]) {
     const text = source(path);
+    assert.doesNotMatch(text, literal("Content Blockers"), path);
     assert.doesNotMatch(text, literal("Block Ads and Trackers"), path);
-    assert.match(text, /blockingWords\.blockAdsAndTrackers/, path);
+    assert.match(text, /blockingWords\.contentBlockers/, path);
   }
 });
 
 test("Close Incognito Tabs has one owner: the deck's confirm, menus and bar, and Material's bar read incognitoWords", () => {
   assert.equal(incognitoWords.closeIncognitoTabs, "Close Incognito Tabs");
-  for (const path of ["components/tabs/TabDeck.tsx", "components/tabs/DeckBottomBar.tsx", "components/ui/MaterialBottomBar.tsx"]) {
+  for (const path of ["components/tabs/TabDeck.tsx", "components/tabs/DeckBottomBar.tsx", "components/ui/MaterialBottomBar.tsx", "components/tabs/ChromeButtons.tsx", "components/duo/DuoSidebar.tsx"]) {
     const text = source(path);
     assert.doesNotMatch(text, /Close Incognito Tabs/, path);
     assert.match(text, /incognitoWords\.closeIncognitoTabs/, path);

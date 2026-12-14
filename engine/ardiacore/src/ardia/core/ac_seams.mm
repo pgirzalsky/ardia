@@ -7,6 +7,7 @@
 #include "base/functional/callback.h"
 #include "chrome/browser/ardia/ac_cli_visible_tabs.h"
 #include "chrome/browser/lifetime/browser_shutdown.h"
+#include "chrome/browser/profiles/profile.h"
 #include "chrome/browser/ui/browser.h"
 #include "chrome/browser/ui/browser_window.h"
 #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
@@ -26,11 +27,15 @@
 #include "ardia/core/ac_desktop_capture.h"
 #include "ardia/core/ac_device_chooser.h"
 #include "ardia/core/ac_discard_veto.h"
+#include "ardia/core/ac_engine_counts.h"
 #include "ardia/core/ac_extension_shortcuts.h"
 #include "ardia/core/ac_extension_view.h"
 #include "ardia/core/ac_host_visibility.h"
 #include "ardia/core/ac_installed_bubble.h"
 #include "ardia/core/ac_launch_switches.h"
+#include "ardia/core/ac_main_delegate.h"
+#include "ardia/core/ac_profile_acquired.h"
+#include "ardia/core/ac_session_ending.h"
 #include "ardia/core/ac_windowless_page.h"
 #include "ui/base/cocoa/drag_permission.h"
 #import "ardia/core/ardiacore_api_internal.h"
@@ -84,9 +89,15 @@ bool IsHiddenFromExtensions(const BrowserWindowInterface* browser) {
   return host && host->internal();
 }
 
+bool AllowsHiddenNavigate(const BrowserWindowInterface* browser) {
+  WindowHost* host = WindowHost::ForBrowser(browser);
+  return host && host->allowing_internal_navigate();
+}
+
 bool KeepsWindowWithoutTabs(const BrowserWindowInterface* browser) {
   WindowHost* host = WindowHost::ForBrowser(browser);
-  return host && !host->closing() && !browser_shutdown::IsTryingToQuit();
+  return host && browser->GetProfile()->IsOffTheRecord() && !host->closing() &&
+         !browser_shutdown::IsTryingToQuit();
 }
 
 std::unique_ptr<BrowserWebContentsDelegate> CreateWebContentsDelegate(
@@ -163,6 +174,8 @@ void DevToolsDockChanged(BrowserWindowInterface* browser,
 }
 
 void InstallChromeHooks() {
+  g_ardia_profile_acquired = &OnProfileAcquired;
+  g_ardia_session_ending = &OnSessionEnding;
   g_ardia_browser_window_factory = &WindowForChromeBrowser;
   g_ardia_reserved_accelerator = &IsReservedAccelerator;
   g_ardia_reserved_global_accelerator = &IsReservedGlobalAccelerator;
@@ -179,6 +192,7 @@ void InstallChromeHooks() {
   g_ardia_cast_dialog = &HandleCastDialog;
   g_ardia_extension_side_panel = &HandleExtensionSidePanel;
   g_ardia_hidden_from_extensions = &IsHiddenFromExtensions;
+  g_ardia_allows_hidden_navigate = &AllowsHiddenNavigate;
   g_ardia_keeps_window_without_tabs = &KeepsWindowWithoutTabs;
   g_ardia_devtools_dock_changed = &DevToolsDockChanged;
   g_ardia_create_web_contents_delegate = &CreateWebContentsDelegate;
@@ -188,6 +202,7 @@ void InstallChromeHooks() {
   g_ardia_viewless_browsers = true;
   InstallWindowlessPageGeometry();
   InstallDiscardVeto();
+  InstallEngineCounts();
   ardia::InstallCliVisibleTabs();
   if (TestFlag("nativeDragRefused")) {
     ui::ArdiaRefuseDragSessionInitiation();

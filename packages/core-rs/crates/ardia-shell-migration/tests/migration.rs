@@ -1,5 +1,6 @@
 mod common;
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
@@ -178,6 +179,7 @@ fn the_rnw_data_and_credentials_are_never_changed() {
             &populated.vault,
             &Faults {
                 fail_at_commit: fail_at,
+                ..Faults::default()
             },
         );
     }
@@ -216,6 +218,7 @@ fn a_crash_before_any_rename_resumes_to_the_same_result() {
             &populated.vault,
             &Faults {
                 fail_at_commit: Some(fail_at),
+                ..Faults::default()
             },
         );
         if crashed.outcome != Outcome::Failed {
@@ -295,6 +298,7 @@ fn webui_data_already_there_is_kept_aside_once() {
         &populated.vault,
         &Faults {
             fail_at_commit: Some(4),
+            ..Faults::default()
         },
     );
     assert_eq!(crashed.outcome, Outcome::Failed);
@@ -480,8 +484,11 @@ fn the_report_carries_only_enums_and_counts() {
     let report = run(&populated.layout, &sealer, &populated.vault);
     let json = report.to_json();
     let object = json.as_object().unwrap();
-    let keys: Vec<&str> = object.keys().map(String::as_str).collect();
-    assert_eq!(keys, ["attempt", "counts", "duration_ms", "outcome", "run", "version"]);
+    let keys: BTreeSet<&str> = object.keys().map(String::as_str).collect();
+    assert_eq!(
+        keys,
+        BTreeSet::from(["attempt", "counts", "duration_ms", "outcome", "run", "version"])
+    );
     assert!(json["run"].as_str().unwrap().bytes().all(|b| b.is_ascii_hexdigit()));
     for (_, value) in json["counts"].as_object().unwrap() {
         assert!(value.is_u64());
@@ -550,6 +557,26 @@ fn a_second_run_waits_for_the_lock() {
         run(&populated.layout, &sealer, &populated.vault).outcome,
         Outcome::MigratedWithSkips
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn the_lock_frees_up_while_a_spawned_child_still_holds_a_copy_of_it() {
+    let scratch = Scratch::new("lock-copy");
+    let sealer = FakeDpapi::new();
+    let populated = populate(&scratch.0, &sealer);
+    let copying = CopiesLockFd::new(&sealer, &populated.layout.webui_data);
+    let first = migrate(&populated.layout, &copying, &populated.vault, &Faults::default());
+    assert_eq!(first.outcome, Outcome::MigratedWithSkips);
+    let spawned_child_copy = copying
+        .spawned_child_copy()
+        .expect("the run seals credentials while it holds the lock");
+    assert_eq!(
+        run(&populated.layout, &sealer, &populated.vault).outcome,
+        Outcome::AlreadyMigrated,
+        "the lock frees up when the run ends even while a forked child hasn't exec'd yet"
+    );
+    drop(spawned_child_copy);
 }
 
 #[test]
@@ -735,6 +762,7 @@ fn a_stop_between_the_report_and_the_marker_resumes_with_both() {
         let populated = populate(&scratch.0, &sealer);
         let faults = Faults {
             fail_at_commit: Some(fail_at),
+            ..Faults::default()
         };
         if migrate(&populated.layout, &sealer, &populated.vault, &faults).outcome != Outcome::Failed {
             total = fail_at - 1;
@@ -752,6 +780,7 @@ fn a_stop_between_the_report_and_the_marker_resumes_with_both() {
         &early.vault,
         &Faults {
             fail_at_commit: Some(total - 1),
+            ..Faults::default()
         },
     );
     assert_eq!(report.failed_stage, Some(Stage::Report));
@@ -765,6 +794,7 @@ fn a_stop_between_the_report_and_the_marker_resumes_with_both() {
         &stopped.vault,
         &Faults {
             fail_at_commit: Some(total),
+            ..Faults::default()
         },
     );
     assert_eq!(report.outcome, Outcome::Failed);
@@ -909,6 +939,7 @@ fn a_newer_pilot_copy_is_kept_beside_the_older_one() {
         &populated.vault,
         &Faults {
             fail_at_commit: Some(3),
+            ..Faults::default()
         },
     );
     assert_eq!(first.outcome, Outcome::Failed);
@@ -975,6 +1006,7 @@ fn a_255_character_secret_conflicting_twice_is_kept_twice() {
         &vault,
         &Faults {
             fail_at_commit: Some(2),
+            ..Faults::default()
         },
     );
     assert_eq!(first.outcome, Outcome::Failed, "{first:?}");
@@ -1084,6 +1116,7 @@ fn an_unchanged_pilot_copy_reuses_its_backup_and_a_changed_one_gets_its_own() {
             &populated.vault,
             &Faults {
                 fail_at_commit: Some(at),
+                ..Faults::default()
             },
         )
     };

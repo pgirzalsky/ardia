@@ -1,3 +1,4 @@
+diff --git a/ui/base/cocoa/drag_permission.h b/ui/base/cocoa/drag_permission.h
 --- a/ui/base/cocoa/drag_permission.h
 +++ b/ui/base/cocoa/drag_permission.h
 @@ -28,6 +28,9 @@
@@ -10,9 +11,10 @@
  // Sets the state of whether a drag session is in progress.
  COMPONENT_EXPORT(UI_BASE)
  void SetDragSessionInProgress(bool in_progress);
+diff --git a/ui/base/cocoa/drag_permission.mm b/ui/base/cocoa/drag_permission.mm
 --- a/ui/base/cocoa/drag_permission.mm
 +++ b/ui/base/cocoa/drag_permission.mm
-@@ -17,12 +17,18 @@
+@@ -17,14 +17,20 @@
  // to do so, and it is easy in this case.
  bool gDragSessionIsInProgress;
  
@@ -25,16 +27,19 @@
 -  return !gDragSessionIsInProgress &&
 +  return !gArdiaDragSessionInitiationRefused && !gDragSessionIsInProgress &&
           NSRunLoop.currentRunLoop.currentMode != NSEventTrackingRunLoopMode;
-+}
-+
-+void ArdiaRefuseDragSessionInitiation() {
-+  gArdiaDragSessionInitiationRefused = true;
  }
  
++void ArdiaRefuseDragSessionInitiation() {
++  gArdiaDragSessionInitiationRefused = true;
++}
++
  void SetDragSessionInProgress(bool in_progress) {
+   CHECK_NE(gDragSessionIsInProgress, in_progress);
+   gDragSessionIsInProgress = in_progress;
+diff --git a/content/app_shim_remote_cocoa/web_contents_view_cocoa.mm b/content/app_shim_remote_cocoa/web_contents_view_cocoa.mm
 --- a/content/app_shim_remote_cocoa/web_contents_view_cocoa.mm
 +++ b/content/app_shim_remote_cocoa/web_contents_view_cocoa.mm
-@@ -242,7 +242,11 @@
+@@ -250,7 +250,11 @@
                          image:(NSImage*)image
                         offset:(NSPoint)offset
                   isPrivileged:(BOOL)isPrivileged {
@@ -47,17 +52,19 @@
      return;
    }
  
+diff --git a/content/browser/web_contents/web_contents_view_mac.h b/content/browser/web_contents/web_contents_view_mac.h
 --- a/content/browser/web_contents/web_contents_view_mac.h
 +++ b/content/browser/web_contents/web_contents_view_mac.h
-@@ -220,6 +220,8 @@
+@@ -219,6 +219,8 @@
+ 
    // Tracks the RenderWidgetHost where the current drag started.
    base::WeakPtr<content::RenderWidgetHostImpl> drag_source_start_rwh_;
- 
-+  void ArdiaEndRefusedDrag(RenderWidgetHostImpl* source_rwh);
 +
++  void ArdiaEndRefusedDrag(RenderWidgetHostImpl* source_rwh);
+ 
    // Our optional delegate.
    std::unique_ptr<WebContentsViewDelegate> delegate_;
- 
+diff --git a/content/browser/web_contents/web_contents_view_mac.mm b/content/browser/web_contents/web_contents_view_mac.mm
 --- a/content/browser/web_contents/web_contents_view_mac.mm
 +++ b/content/browser/web_contents/web_contents_view_mac.mm
 @@ -42,6 +42,9 @@
@@ -87,23 +94,26 @@
  
  void WebContentsViewMac::StartDragging(
      RenderFrameHost& source_rfh,
-@@ -227,6 +240,13 @@
+@@ -227,8 +240,15 @@
    // Disallow reentrant drags. This uses the destination's state because
    // the source frame might be destroyed during an active drag session.
    if ([drag_dest_ didInitiateDrag] || drag_source_start_rwh_) {
 +    if (drag_source_start_rwh_.get() != source_rwh) {
 +      ArdiaEndRefusedDrag(source_rwh);
 +    }
-+    return;
-+  }
-+  if (!remote_ns_view_ && !ui::IsDragSessionInitiationAllowed()) {
-+    ArdiaEndRefusedDrag(source_rwh);
      return;
    }
++  if (!remote_ns_view_ && !ui::IsDragSessionInitiationAllowed()) {
++    ArdiaEndRefusedDrag(source_rwh);
++    return;
++  }
    // A window move loop already owns the held mouse button; refuse to start a
+   // dragging session that would interfere with it.
+   if (remote_cocoa::CocoaWindowMoveLoop::IsActive()) {
+diff --git a/content/browser/renderer_host/render_widget_host_impl.cc b/content/browser/renderer_host/render_widget_host_impl.cc
 --- a/content/browser/renderer_host/render_widget_host_impl.cc
 +++ b/content/browser/renderer_host/render_widget_host_impl.cc
-@@ -142,6 +142,7 @@
+@@ -143,6 +143,7 @@
  #include "third_party/blink/public/mojom/input/touch_event.mojom.h"
  #include "third_party/perfetto/include/perfetto/tracing/track_event_args.h"
  #include "ui/accessibility/platform/browser_accessibility_manager.h"
@@ -111,7 +121,7 @@
  #include "ui/base/clipboard/clipboard_constants.h"
  #include "ui/base/cursor/cursor.h"
  #include "ui/base/dragdrop/mojom/drag_drop_types.mojom.h"
-@@ -2213,7 +2214,7 @@
+@@ -2221,7 +2222,7 @@
        ConvertWindowPointToViewport(client_point), screen_point, operation,
        std::move(callback));
    if (frame_tree_) {
@@ -120,7 +130,7 @@
    }
  }
  
-@@ -2224,7 +2225,7 @@
+@@ -2232,7 +2233,7 @@
    }
    blink_frame_widget_->DragSourceSystemDragEnded();
    if (frame_tree_) {
@@ -129,7 +139,7 @@
    }
  }
  
-@@ -3262,6 +3263,13 @@
+@@ -3281,6 +3282,13 @@
      if (intercepted) {
        return;
      }
@@ -143,6 +153,7 @@
    }
  
    RenderViewHostDelegateView* view = delegate_->GetDelegateView();
+diff --git a/content/browser/devtools/devtools_instrumentation.h b/content/browser/devtools/devtools_instrumentation.h
 --- a/content/browser/devtools/devtools_instrumentation.h
 +++ b/content/browser/devtools/devtools_instrumentation.h
 @@ -84,6 +84,7 @@
@@ -162,6 +173,7 @@
  
  // Asks any interested agents to handle the given certificate error. Returns
  // |true| if the error was handled, |false| otherwise.
+diff --git a/content/browser/devtools/devtools_instrumentation.cc b/content/browser/devtools/devtools_instrumentation.cc
 --- a/content/browser/devtools/devtools_instrumentation.cc
 +++ b/content/browser/devtools/devtools_instrumentation.cc
 @@ -2331,9 +2331,9 @@
@@ -176,6 +188,7 @@
  }
  
  namespace {
+diff --git a/content/browser/devtools/protocol/input_handler.h b/content/browser/devtools/protocol/input_handler.h
 --- a/content/browser/devtools/protocol/input_handler.h
 +++ b/content/browser/devtools/protocol/input_handler.h
 @@ -14,6 +14,7 @@
@@ -203,17 +216,17 @@
    class DragController {
     public:
      // `handler` must live as long as the drag controller.
-@@ -216,6 +218,10 @@
- 
+@@ -217,6 +219,10 @@
      // Returns `true` if we are currently dragging.
      bool IsDragging() { return !!drag_state_; }
-+
+ 
 +    void ArdiaForgetDrag();
 +    void ArdiaLeaveTargets(RenderWidgetHostImpl* except);
 +    void ArdiaExplicitlyEntered(RenderWidgetHostImpl* widget);
- 
++
     private:
      struct DragState;
+     struct InitialState;
 @@ -228,14 +234,16 @@
          RenderFrameHost* source_frame,
          const blink::mojom::DragEventSourceInfo* event_info,
@@ -299,6 +312,7 @@
    DragController drag_controller_;
    const bool allow_file_access_;
    const bool allow_sending_input_to_browser_ = false;
+diff --git a/content/browser/devtools/protocol/input_handler.cc b/content/browser/devtools/protocol/input_handler.cc
 --- a/content/browser/devtools/protocol/input_handler.cc
 +++ b/content/browser/devtools/protocol/input_handler.cc
 @@ -18,6 +18,7 @@
@@ -309,19 +323,22 @@
  #include "base/memory/raw_ptr.h"
  #include "base/strings/string_split.h"
  #include "base/strings/stringprintf.h"
-@@ -68,6 +69,8 @@
- bool (*g_ardia_devtools_may_input)(content::DevToolsAgentHostClient* root_client,
-                                    content::RenderFrameHost* frame) = nullptr;
+@@ -58,14 +59,37 @@
+ #include "ui/gfx/geometry/point_f.h"
+ #include "ui/gfx/range/range.h"
+
++#include "ardia/core/ac_content_hooks.h"  // nogncheck
+ #include "base/trace_event/trace_id_helper.h"
+ #include "content/public/browser/web_contents.h"
+ #include "third_party/blink/public/mojom/drag/drag.mojom.h"
+ #include "ui/latency/latency_info.h"
  
 +int g_ardia_drags_ended[kArdiaDragEndKinds] = {};
 +
  namespace content::protocol {
  
  namespace {
-@@ -94,6 +97,25 @@
-   return found && allowed;
- }
- 
++
 +
 +void ArdiaEndDragSource(RenderWidgetHostImpl* source,
 +                        RenderWidgetHostImpl* point_widget,
@@ -342,9 +359,9 @@
 +  }
 +}
  
- bool ArdiaRestrictedSession(DevToolsSession* session) {
-   return g_ardia_devtools_may_input &&
-@@ -981,6 +1003,9 @@
+ gfx::PointF CssPixelsToPointF(double x, double y, float scale_factor) {
+   return gfx::PointF(x * scale_factor, y * scale_factor);
+@@ -946,6 +970,9 @@
    // Acts as a counting semaphore for concurrent updates.
    size_t updating;
    base::OnceClosure updated_callback;
@@ -354,7 +371,7 @@
  };
  
  struct InputHandler::DragController::InitialState {
-@@ -1072,9 +1097,8 @@
+@@ -1037,9 +1064,8 @@
      return;
    }
    // If we entered a widget previously, we need to leave it.
@@ -366,10 +383,10 @@
    drag_state_->data.view_id = host.GetRoutingID();
    host.DragTargetDragEnter(drag_state_->data, drag_state_->pos,
                             drag_state_->pos, drag_state_->mask,
-@@ -1082,17 +1106,65 @@
+@@ -1047,17 +1073,65 @@
    drag_state_->host = host.GetWeakPtr();
  }
- 
+
 +void InputHandler::DragController::ArdiaLeaveTargets(
 +    RenderWidgetHostImpl* except) {
 +  RenderWidgetHostImpl* over = drag_state_ ? drag_state_->host.get() : nullptr;
@@ -435,7 +452,7 @@
    UpdateDragging(*initial_state_->host,
                   // Note we don't move it here. See
                   // InputHandler::DragController::HandleMouseEvent.
-@@ -1101,18 +1173,31 @@
+@@ -1066,18 +1140,31 @@
  }
  
  void InputHandler::DragController::CancelDragging(base::OnceClosure callback) {
@@ -476,7 +493,7 @@
  }
  
  void InputHandler::DragController::UpdateDragging(
-@@ -1125,22 +1210,34 @@
+@@ -1090,22 +1177,34 @@
  
    EnsureDraggingEntered(host, *event);
    const int modifiers = event->GetModifiers();
@@ -516,7 +533,7 @@
      return;
    }
    drag_state_->data.operation = operation;
-@@ -1165,9 +1262,22 @@
+@@ -1130,9 +1229,22 @@
      return;
    }
    if (drag_state_->updating > 0) {
@@ -542,7 +559,7 @@
      // Chaining callbacks to ensure none get replaced.
      drag_state_->updated_callback =
          drag_state_->updated_callback ? std::move(drag_state_->updated_callback)
-@@ -1176,35 +1286,33 @@
+@@ -1141,44 +1253,75 @@
      return;
    }
    if (host_hint) {
@@ -577,18 +594,16 @@
      CancelDragging(
          base::BindOnce(&FailSafe<DispatchMouseEventCallback>::sendFailure,
                         std::move(callback), DispatchResponse::InternalError()));
--    return;
--  }
+     return;
+   }
 -  if (!drag_state_) {
 -    // Dragging ended, perhaps due to a previous mouse up or a drag
 -    // cancellation.
 -    handler_->OnWidgetForDispatchMouseEvent(
 -        callback->release(), std::move(event), view, maybe_point);
-     return;
-   }
+-    return;
+-  }
    auto* host = RenderWidgetHostImpl::From(view->GetRenderWidgetHost());
-@@ -1216,10 +1324,43 @@
-   }
    auto point = *maybe_point;
  
 -  host->DragTargetDrop(drag_state_->data, point, point, event->GetModifiers(),
@@ -634,7 +649,7 @@
        base::BindOnce(&FailSafe<DispatchMouseEventCallback>::sendSuccess,
                       std::move(callback)));
  }
-@@ -1231,7 +1372,87 @@
+@@ -1190,7 +1333,87 @@
        allow_file_access_(allow_file_access),
        allow_sending_input_to_browser_(allow_sending_input_to_browser) {}
  
@@ -720,10 +735,10 @@
 +      base::BindOnce(&FailSafe<DispatchDragEventCallback>::sendSuccess,
 +                     std::move(callback)));
 +}
- 
+
  // static
  std::vector<InputHandler*> InputHandler::ForAgentHost(
-@@ -1556,22 +1777,38 @@
+@@ -1505,22 +1728,38 @@
    widget_host->delegate()
        ->GetRenderWidgetHostAtPointAsynchronously(
            widget_host->GetView(), CssPixelsToPointF(x, y, ScaleFactor()),
@@ -767,7 +782,7 @@
      callback->sendFailure(Response::InternalError());
      return;
    }
-@@ -1591,61 +1828,62 @@
+@@ -1536,61 +1775,62 @@
        GetEventModifiers(modifiers.value_or(blink::WebInputEvent::kNoModifiers),
                          false, false, 0, 0);
    if (event_type == Input::DispatchDragEvent::TypeEnum::DragEnter) {
@@ -868,9 +883,9 @@
    } else {
      callback->sendFailure(Response::InvalidParams(
          base::StringPrintf("Unexpected event type '%s'", event_type.c_str())));
-@@ -1698,12 +1936,27 @@
-     }
-   }
+@@ -1630,12 +1870,27 @@
+     const blink::mojom::DragEventSourceInfo* event_info,
+     bool* intercepted) {
    // Only allow when Input.setInterceptDrags is disabled.
 +  RenderWidgetHostImpl* ardia_source = source_frame
 +      ? RenderWidgetHostImpl::From(source_frame->GetRenderWidgetHost())
@@ -898,7 +913,7 @@
      }
      return;
    }
-@@ -1712,6 +1965,9 @@
+@@ -1644,6 +1899,9 @@
      return;
    }
    *intercepted = true;
@@ -908,7 +923,7 @@
  
    auto items =
        std::make_unique<protocol::Array<protocol::Input::DragDataItem>>();
-@@ -1736,12 +1992,17 @@
+@@ -1668,12 +1926,17 @@
                                   .Build());
  }
  
@@ -929,7 +944,7 @@
    intercept_drags_ = enabled;
    return Response::Success();
  }
-@@ -1801,7 +2062,8 @@
+@@ -1722,7 +1985,8 @@
  
  void InputHandler::CancelDragging(
      std::unique_ptr<CancelDraggingCallback> callback) {
@@ -939,7 +954,7 @@
      callback->sendSuccess();
      return;
    }
-@@ -2438,6 +2700,7 @@
+@@ -2360,6 +2624,7 @@
  
  void InputHandler::ClearInputState() {
    ardia_press_.reset();

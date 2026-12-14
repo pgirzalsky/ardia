@@ -1,6 +1,6 @@
 import { Children, createContext, useContext, useState, type ReactNode, type RefObject } from "react";
 import { ActivityIndicator, StyleSheet, Text, View, type ViewInstance } from "react-native";
-import { Pressable } from "react-native-gesture-handler";
+import { GesturePressable as Pressable } from "../ui/GesturePressable";
 import { withAlpha } from "../../lib/color";
 import { MaterialIconButton, Symbol, ToggleTrack, type SymbolName } from "../ui";
 import { MATERIAL_STATE } from "../ui/materialRoles";
@@ -9,6 +9,7 @@ import { useMaterialTheme } from "../ui/materialTheme";
 import { MATERIAL_SEGMENT_GAP, materialSegmentCorners, materialShape, materialSize, materialType } from "../ui/materialTokens";
 import { dismissWords } from "../../lib/sharedWords";
 import { NoticeDot, withUpdateWords } from "./UpdateDot";
+import { navRowAccessibility } from "./navRowAccessibility";
 
 const AVATAR = 40;
 const RADIO = 20;
@@ -30,12 +31,13 @@ type AppBarProps = {
   topInset: number;
   leftInset: number;
   rightInset: number;
+  sidebar?: boolean;
 };
 
-export function MaterialSettingsAppBar({ title, onBack, onClose, leading, trailing, mediumAppBar, collapsed, scrolled, topInset, leftInset, rightInset }: AppBarProps) {
+export function MaterialSettingsAppBar({ title, onBack, onClose, leading, trailing, mediumAppBar, collapsed, scrolled, topInset, leftInset, rightInset, sidebar = false }: AppBarProps) {
   const { scheme } = useMaterialTheme();
   return (
-    <View testID="materialTopAppBar" style={[styles.appBar, { paddingTop: topInset, paddingLeft: leftInset + 4, paddingRight: rightInset + 4, backgroundColor: materialAppBarFill(scheme, scrolled) }]}>
+    <View testID="materialTopAppBar" style={[styles.appBar, { paddingTop: topInset, paddingLeft: leftInset + 4, paddingRight: rightInset + 4, backgroundColor: sidebar && !scrolled ? scheme.surfaceContainerLow : materialAppBarFill(scheme, scrolled) }]}>
       <View style={styles.appBarRow}>
         {onBack ? (
           <MaterialIconButton testID="materialSettingsBack" icon="arrowRight" flipped label="Back" ink={scheme.onSurface} onPress={onBack} />
@@ -167,22 +169,23 @@ type RowBase = { title: string; icon?: SymbolName; tint?: string; divider?: bool
 
 const rowStyle = (supporting: unknown) => [styles.row, supporting ? styles.rowTwoLine : null];
 
-export function MaterialNavRow({ title, icon, value, detail, dot = false, valueActs = false, onPress }: RowBase & { value?: string; detail?: string; dot?: boolean; valueActs?: boolean; onPress: () => void }) {
+export function MaterialNavRow({ title, icon, value, detail, dot = false, valueActs = false, selected, onPress }: RowBase & { value?: string; detail?: string; dot?: boolean; valueActs?: boolean; selected?: boolean; onPress: () => void }) {
+  const { scheme } = useMaterialTheme();
   const ripple = useMaterialRipple();
   const supporting = value ?? detail;
   return (
-    <Pressable testID={`materialSettingsRow:${title}`} accessibilityRole="button" accessibilityLabel={withUpdateWords(detail ? `${title}, ${detail}` : title, dot)} accessibilityValue={value ? { text: value } : undefined} android_ripple={ripple} onPress={onPress} style={rowStyle(supporting)}>
+    <Pressable testID={`materialSettingsRow:${title}`} accessibilityRole="button" accessibilityState={selected === undefined ? undefined : { selected }} {...navRowAccessibility(withUpdateWords(detail ? `${title}, ${detail}` : title, dot), value, "android")} android_ripple={ripple} onPress={onPress} style={[rowStyle(supporting), selected ? { backgroundColor: scheme.secondaryContainer } : null]}>
       <MaterialSettingsLeading icon={icon} />
-      <ItemText title={title} supporting={supporting} supportingActs={valueActs && value !== undefined} />
+      <ItemText title={title} supporting={supporting} color={selected ? scheme.onSecondaryContainer : undefined} supportingActs={valueActs && value !== undefined} />
       {dot ? <NoticeDot /> : null}
     </Pressable>
   );
 }
 
-export function MaterialToggleRow({ title, icon, value, onChange, detail, buttonRef }: RowBase & { value: boolean; onChange: (value: boolean) => void; detail?: string; buttonRef?: RefObject<ViewInstance | null> }) {
+export function MaterialToggleRow({ title, icon, value, onChange, detail, buttonRef, disabled = false }: RowBase & { value: boolean; onChange: (value: boolean) => void; detail?: string; buttonRef?: RefObject<ViewInstance | null>; disabled?: boolean }) {
   const ripple = useMaterialRipple();
   return (
-    <Pressable ref={buttonRef} testID={`materialSettingsRow:${title}`} accessibilityRole="switch" accessibilityLabel={title} accessibilityHint={detail} accessibilityState={{ checked: value }} android_ripple={ripple} onPress={() => onChange(!value)} style={rowStyle(detail)}>
+    <Pressable ref={buttonRef} testID={`materialSettingsRow:${title}`} accessibilityRole="switch" accessibilityLabel={title} accessibilityHint={detail} accessibilityState={{ checked: value, disabled }} disabled={disabled} android_ripple={ripple} onPress={() => onChange(!value)} style={[rowStyle(detail), disabled ? styles.disabledRow : null]}>
       <View style={styles.rowInner} importantForAccessibility="no-hide-descendants" accessibilityElementsHidden>
         <MaterialSettingsLeading icon={icon} />
         <ItemText title={title} supporting={detail} />
@@ -287,6 +290,7 @@ const styles = StyleSheet.create({
   row: { flexDirection: "row", alignItems: "center", gap: 16, minHeight: materialSize.listItemOneLine, paddingHorizontal: 16, paddingVertical: 8 },
   rowTwoLine: { minHeight: materialSize.listItemTwoLine },
   leading: { width: materialSize.icon, height: materialSize.icon, alignItems: "center", justifyContent: "center" },
+  disabledRow: { opacity: MATERIAL_STATE.disabledContent },
   rowInner: { flex: 1, flexDirection: "row", alignItems: "center", gap: 16 },
   radioList: { marginHorizontal: -24 },
   radioRow: { flexDirection: "row", alignItems: "center", minHeight: materialSize.touchTarget + 8, paddingHorizontal: 12, gap: 4 },

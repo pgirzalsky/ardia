@@ -8,6 +8,8 @@
 #include <variant>
 #include <vector>
 
+#include "ardia/core/ac_fatal_note.h"
+#include "ardia/core/ac_feature_switches.h"
 #include "base/base_switches.h"
 #include "base/command_line.h"
 #include "base/environment.h"
@@ -26,8 +28,11 @@
 #include "chrome/browser/chrome_browser_main.h"
 #include "chrome/browser/chrome_browser_main_extra_parts.h"
 #include "chrome/browser/ardia/ac_cli_console_ring.h"
+#include "chrome/browser/ardia/ac_cli_lean_mode.h"
+#include "chrome/browser/ardia/ac_cli_network_ring.h"
 #include "chrome/browser/ardia/ac_scripts_policy.h"
 #include "chrome/browser/chrome_content_browser_client.h"
+#include "chrome/browser/webauthn/chrome_authenticator_request_delegate_mac.h"
 #include "chrome/common/chrome_paths.h"
 #include "chrome/common/chrome_paths_internal.h"
 #include "chrome/common/chrome_switches.h"
@@ -163,6 +168,7 @@ class ACBrowserMainExtraParts : public ChromeBrowserMainExtraParts {
         KeepAliveOrigin::APP_CONTROLLER, KeepAliveRestartOption::DISABLED);
     StartLifetimeObservers();
     ardia::InstallCliConsoleRing();
+    ardia::InstallCliNetworkRing();
   }
   void PostBrowserStart() override {
     g_browser_started = true;
@@ -195,6 +201,7 @@ class ACBrowserMainParts : public content::BrowserMainParts {
   int PreCreateThreads() override { return chrome_->PreCreateThreads(); }
   int PostCreateThreads() override { return chrome_->PostCreateThreads(); }
   int PreMainMessageLoopRun() override {
+    ScopedICloudKeychainAnswerForPrefDefaults cached_passkey_default;
     result_ = chrome_->PreMainMessageLoopRun();
     return result_;
   }
@@ -242,6 +249,33 @@ class ACContentBrowserClient : public ChromeContentBrowserClient {
     AddAppSchemeThrottle(registry);
     MaybeAddNavigationHoldThrottle(registry);
     ardia::AddScriptsPagesThrottle(registry);
+  }
+  void WillCreateURLLoaderFactory(
+      content::BrowserContext* browser_context,
+      content::RenderFrameHost* frame,
+      int render_process_id,
+      URLLoaderFactoryType type,
+      const url::Origin& request_initiator,
+      const net::IsolationInfo& isolation_info,
+      std::optional<int64_t> navigation_id,
+      ukm::SourceIdObj ukm_source_id,
+      network::URLLoaderFactoryBuilder& factory_builder,
+      mojo::PendingRemote<network::mojom::TrustedURLLoaderHeaderClient>*
+          header_client,
+      bool* bypass_redirect_checks,
+      bool* disable_secure_dns,
+      network::mojom::URLLoaderFactoryOverridePtr* factory_override,
+      scoped_refptr<base::SequencedTaskRunner> navigation_response_task_runner,
+      bool is_for_network_service) override {
+    ChromeContentBrowserClient::WillCreateURLLoaderFactory(
+        browser_context, frame, render_process_id, type, request_initiator,
+        isolation_info, navigation_id, ukm_source_id, factory_builder,
+        header_client, bypass_redirect_checks, disable_secure_dns,
+        factory_override, std::move(navigation_response_task_runner),
+        is_for_network_service);
+    if (type == URLLoaderFactoryType::kDocumentSubResource && frame) {
+      ardia::MaybeProxyLeanURLLoaderFactory(frame, factory_builder);
+    }
   }
   std::optional<base::TimeDelta> GetSpareRendererDelayForSiteURL(
       const GURL& site_url) override {
@@ -316,13 +350,6 @@ void KeepMemoryReducer(base::CommandLine* command_line) {
   }
 }
 
-void MergeFeatures(base::CommandLine* command_line, const char* list, std::string_view features) {
-  const std::string current = command_line->GetSwitchValueASCII(list);
-  command_line->RemoveSwitch(list);
-  command_line->AppendSwitchASCII(list, current.empty() ? std::string(features)
-                                                        : current + "," + std::string(features));
-}
-
 constexpr int kDiskSpaceCheckSeconds = 60;
 
 void QuietIdleTimers(base::CommandLine* command_line) {
@@ -344,6 +371,7 @@ std::optional<int> ACMainDelegate::BasicStartupComplete() {
                 "Glic,GlicActor,GlicActorUi,ApiGlicPrivate,ContextualCueing,"
                 "GlicZeroStateSuggestions,SettingsGlowupJourneys");
   if (!command_line->HasSwitch(switches::kProcessType)) {
+    NoteFatalMessagesInCrashReports();
     g_ardia_background_instance = BackgroundInstance();
     DecideTestGateAtStartup();
     KeepRealProfileClosed(command_line, "at startup");
@@ -354,6 +382,7 @@ std::optional<int> ACMainDelegate::BasicStartupComplete() {
     command_line->AppendSwitch("keep-old-history");
     command_line->RemoveSwitch(switches::kMakeDefaultBrowser);
     MergeFeatures(command_line, switches::kEnableFeatures, "WebContentsDiscard");
+    ReportDanglingUnretainedWithoutCrashing(command_line);
     QuietIdleTimers(command_line);
   }
   if (command_line->HasSwitch(extensions::switches::kExtensionProcess)) {

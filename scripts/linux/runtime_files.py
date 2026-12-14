@@ -1,19 +1,25 @@
 #!/usr/bin/env python3
 import argparse
+import collections
 import hashlib
 import json
 import lzma
+import mmap
 import os
 import pathlib
+import platform
 import posixpath
 import re
 import shutil
+import signal
 import stat
+import struct
+import subprocess
 import sys
 import tarfile
 
 REQUIRED = ('chrome', 'chrome_crashpad_handler', 'icudtl.dat', 'resources.pak', 'chrome_100_percent.pak', 'chrome_200_percent.pak', 'locales', 'v8_context_snapshot.bin')
-OPTIONAL = ('snapshot_blob.bin', 'libEGL.so', 'libGLESv2.so', 'libvk_swiftshader.so', 'vk_swiftshader_icd.json', 'libvulkan.so.1', 'libqt5_shim.so', 'libqt6_shim.so', 'chrome_sandbox', 'manifest.json')
+OPTIONAL = ('snapshot_blob.bin', 'libEGL.so', 'libGLESv2.so', 'libvk_swiftshader.so', 'vk_swiftshader_icd.json', 'libvulkan.so.1', 'libwayland-client.so.0', 'libqt5_shim.so', 'libqt6_shim.so', 'chrome_sandbox', 'manifest.json')
 NEVER_STRIPPED = ('chrome_sandbox',)
 LOCALE_BUILD_FILES = ('*.info',)
 ARCHIVE_ROOT = 'ardiacore-linux-x64'
@@ -21,16 +27,60 @@ SYMBOLS_ROOT = 'ardiacore-linux-x64-symbols'
 MANIFEST_FORMAT = 2
 TARGET_OS = 'linux'
 TARGET_CPU = 'x64'
+ELF_MACHINES = {'x64': 62, 'arm64': 183}
+VALID_CPUS = tuple(ELF_MACHINES)
 HEX40 = re.compile(r'^[0-9a-f]{40}$')
 HEX64 = re.compile(r'^[0-9a-f]{64}$')
+HERE = pathlib.Path(__file__).resolve().parent
+SHARED_WAYLAND = 'libwayland-client.so.0'
+SHARED_WAYLAND_ABI = ('wl_display_connect', 'wl_proxy_marshal_flags', 'wl_proxy_set_tag', 'wl_proxy_get_tag', 'wl_display_prepare_read_queue',
+                      'wl_display_dispatch_queue_pending', 'wl_display_create_queue', 'wl_proxy_create_wrapper')
+SHARED_WAYLAND_PROBE = HERE / 'wayland_dispatch_probe.py'
+SHARED_WAYLAND_PROBE_SECONDS = 60
+HOST_ELF_MACHINES = {'x86_64': 62, 'aarch64': 183}
+SHARED_WAYLAND_GLIBC_ADVICE = 'build the engine against Chromium\'s Debian sysroot so its libwayland-client keeps to glibc 2.28'
+ORIGIN_ENTRIES = ('$ORIGIN', '$ORIGIN/.')
+ELF_SECTION = struct.Struct('<IIQQQQIIQQ')
+DYNAMIC_ENTRY = struct.Struct('<qQ')
+DYNAMIC_SYMBOL = struct.Struct('<IBBHQQ')
+SHT_STRTAB = 3
+SHT_DYNAMIC = 6
+SHT_DYNSYM = 11
+DT_NULL = 0
+DT_NEEDED = 1
+DT_SONAME = 14
+DT_RPATH = 15
+DT_RUNPATH = 29
+SHN_UNDEF = 0
+EXPORTED_BINDINGS = (1, 2)
+EXPORTED_VISIBILITIES = (0, 3)
+Linking = collections.namedtuple('Linking', 'needed soname runpath rpath exports')
 
 
-def archive_name(key):
-    return f'ArdiaCore-{key[:12]}-linux-{TARGET_CPU}.tar.xz'
+class MalformedElf(ValueError):
+    pass
 
 
-def symbols_name(key):
-    return f'ArdiaCore-{key[:12]}-linux-{TARGET_CPU}-symbols.tar.xz'
+def check_cpu(cpu):
+    if cpu not in VALID_CPUS:
+        raise ValueError(f'unsupported Linux CPU: {cpu}')
+    return cpu
+
+
+def archive_root(cpu=TARGET_CPU):
+    return f'ardiacore-linux-{cpu}'
+
+
+def symbols_root(cpu=TARGET_CPU):
+    return f'ardiacore-linux-{cpu}-symbols'
+
+
+def archive_name(key, cpu=TARGET_CPU):
+    return f'ArdiaCore-{key[:12]}-linux-{cpu}.tar.xz'
+
+
+def symbols_name(key, cpu=TARGET_CPU):
+    return f'ArdiaCore-{key[:12]}-linux-{cpu}-symbols.tar.xz'
 
 
 def release_tag(key):
@@ -78,7 +128,7 @@ def sha256_of(path):
     return digest.hexdigest()
 
 
-def serves(directory, key, table):
+def serves(directory, key, table, cpu=TARGET_CPU):
     path = directory / 'manifest.json'
     if not HEX40.match(key) or not path.is_file():
         return False
@@ -88,7 +138,7 @@ def serves(directory, key, table):
         return False
     if not isinstance(manifest, dict):
         return False
-    expected = {'format': MANIFEST_FORMAT, 'target_os': TARGET_OS, 'target_cpu': TARGET_CPU}
+    expected = {'format': MANIFEST_FORMAT, 'target_os': TARGET_OS, 'target_cpu': check_cpu(cpu)}
     if any(manifest.get(name) != value for name, value in expected.items()):
         return False
     engine_key, chrome_sha256 = manifest.get('engine_key'), manifest.get('chrome_sha256')
@@ -112,7 +162,168 @@ def runtime_problems(directory):
             problems.append(name)
     if not problems and not os.access(directory / 'chrome', os.X_OK):
         problems.append('chrome is not executable')
+    if not problems:
+        problems.extend(shared_wayland_contract_problems(directory))
     return problems
+
+
+def _inside(start, length, total):
+    if start + length > total:
+        raise MalformedElf(f'{length} bytes at {start} run past the end of the file')
+
+
+def _string_table(data, sections, link):
+    if link >= len(sections) or sections[link][1] != SHT_STRTAB:
+        raise MalformedElf(f'section {link} is not a string table')
+    start, size = sections[link][4], sections[link][5]
+    _inside(start, size, len(data))
+
+    def text(offset):
+        if offset >= size:
+            raise MalformedElf(f'string offset {offset} is past the {size}-byte string table')
+        end = data.find(b'\x00', start + offset, start + size)
+        if end < 0:
+            raise MalformedElf(f'the string at {offset} runs past the end of its string table')
+        return data[start + offset:end].decode('utf-8', 'replace')
+    return text
+
+
+def _linking(data):
+    shoff, = struct.unpack_from('<Q', data, 0x28)
+    shentsize, shnum = struct.unpack_from('<HH', data, 0x3a)
+    if shnum == 0 or shentsize < ELF_SECTION.size:
+        raise MalformedElf('it has no section headers of the 64-bit size')
+    _inside(shoff, shnum * shentsize, len(data))
+    sections = [ELF_SECTION.unpack_from(data, shoff + index * shentsize) for index in range(shnum)]
+    needed, soname, runpath, rpath, exports = [], None, [], [], set()
+    for _, kind, _, _, offset, size, link, _, _, _ in sections:
+        if kind == SHT_DYNAMIC:
+            _inside(offset, size, len(data))
+            text = _string_table(data, sections, link)
+            for at in range(offset, offset + size - size % DYNAMIC_ENTRY.size, DYNAMIC_ENTRY.size):
+                tag, value = DYNAMIC_ENTRY.unpack_from(data, at)
+                if tag == DT_NULL:
+                    break
+                if tag == DT_NEEDED:
+                    needed.append(text(value))
+                elif tag == DT_SONAME:
+                    soname = text(value)
+                elif tag == DT_RUNPATH:
+                    runpath.extend(text(value).split(':'))
+                elif tag == DT_RPATH:
+                    rpath.extend(text(value).split(':'))
+        elif kind == SHT_DYNSYM:
+            _inside(offset, size, len(data))
+            text = _string_table(data, sections, link)
+            for at in range(offset + DYNAMIC_SYMBOL.size, offset + size - size % DYNAMIC_SYMBOL.size, DYNAMIC_SYMBOL.size):
+                name, info, other, shndx, _, _ = DYNAMIC_SYMBOL.unpack_from(data, at)
+                if shndx != SHN_UNDEF and info >> 4 in EXPORTED_BINDINGS and other & 3 in EXPORTED_VISIBILITIES:
+                    exports.add(text(name))
+    return Linking(needed, soname, runpath, rpath, exports)
+
+
+def linking(path):
+    with path.open('rb') as handle:
+        if os.fstat(handle.fileno()).st_size < 64:
+            raise ValueError(f'{path} is not a 64-bit little-endian ELF file')
+        with mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            if data[:4] != b'\x7fELF' or data[4] != 2 or data[5] != 1:
+                raise ValueError(f'{path} is not a 64-bit little-endian ELF file')
+            try:
+                return _linking(data)
+            except (struct.error, MalformedElf) as problem:
+                raise ValueError(f'{path} has a malformed ELF dynamic section: {problem}') from problem
+
+
+def search_path(facts):
+    return facts.runpath or facts.rpath
+
+
+def is_origin_entry(entry):
+    return entry.replace('${ORIGIN}', '$ORIGIN').rstrip('/') in ORIGIN_ENTRIES
+
+
+def finds_beside_itself(facts):
+    entries = search_path(facts)
+    return bool(entries) and is_origin_entry(entries[0])
+
+
+def shared_wayland_problems(directory):
+    chrome = directory / 'chrome'
+    library = directory / SHARED_WAYLAND
+    shipped = library.exists() or library.is_symlink()
+    if not is_elf(chrome):
+        return [f'{SHARED_WAYLAND} ships beside a chrome that is not an ELF file'] if shipped else []
+    try:
+        facts = linking(chrome)
+    except ValueError as problem:
+        return [str(problem)]
+    if SHARED_WAYLAND not in facts.needed:
+        if shipped:
+            return [f'{SHARED_WAYLAND} ships, but chrome does not link it, so pages and the app would each load their own libwayland']
+        return []
+    problems = []
+    if not finds_beside_itself(facts):
+        found = ':'.join(search_path(facts)) or 'none'
+        problems.append(f'chrome needs {SHARED_WAYLAND}, but its RUNPATH/RPATH ({found}) does not search $ORIGIN first, so it would load the system libwayland')
+    if not library.is_file():
+        problems.append(f'chrome needs {SHARED_WAYLAND}, which is missing, so Ardia could not start even on X11')
+        return problems
+    try:
+        shared = linking(library)
+    except ValueError as problem:
+        return problems + [str(problem)]
+    if shared.soname != SHARED_WAYLAND:
+        problems.append(f'{SHARED_WAYLAND} has the SONAME {shared.soname!r}, not {SHARED_WAYLAND!r}')
+    absent = [name for name in SHARED_WAYLAND_ABI if name not in shared.exports]
+    if absent:
+        problems.append(f'{SHARED_WAYLAND} does not export {", ".join(absent)}, which the GPUI app needs')
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))
+    import glibc_baseline
+    try:
+        glibc_baseline.check(library, advice=SHARED_WAYLAND_GLIBC_ADVICE)
+    except ValueError as problem:
+        problems.append(str(problem))
+    return problems
+
+
+def loadable_here(path):
+    with path.open('rb') as handle:
+        header = handle.read(64)
+    if len(header) < 64 or header[:4] != b'\x7fELF' or header[4] != 2 or header[5] != 1:
+        return False
+    machine, = struct.unpack_from('<H', header, 18)
+    program_headers, = struct.unpack_from('<H', header, 56)
+    return sys.platform == 'linux' and program_headers > 0 and machine == HOST_ELF_MACHINES.get(platform.machine())
+
+
+def dispatch_problems(library):
+    if not library.is_file() or not loadable_here(library):
+        return []
+    try:
+        result = subprocess.run([sys.executable, '-I', str(SHARED_WAYLAND_PROBE), str(library.resolve())], capture_output=True, text=True,
+                                timeout=SHARED_WAYLAND_PROBE_SECONDS)
+    except subprocess.TimeoutExpired:
+        return [f'{SHARED_WAYLAND} handed no event to a wl_proxy dispatcher within {SHARED_WAYLAND_PROBE_SECONDS} s']
+    if result.returncode == 0:
+        return []
+    if result.returncode < 0:
+        name = signal.Signals(-result.returncode).name
+        return [f'{SHARED_WAYLAND} dies with {name} when it hands an event to a wl_proxy dispatcher, which the GPUI app\'s wayland-backend '
+                'gives every proxy: build it with //build/config/sanitizers:cfi_icall_disable']
+    detail = (result.stderr or result.stdout).strip()[-300:]
+    return [f'{SHARED_WAYLAND} did not hand an event to a wl_proxy dispatcher ({detail})']
+
+
+def shared_wayland_contract_problems(directory):
+    return shared_wayland_problems(directory) or dispatch_problems(directory / SHARED_WAYLAND)
+
+
+def check_shared_wayland(directory):
+    problems = shared_wayland_contract_problems(directory)
+    if problems:
+        raise ValueError(f'the engine in {directory} breaks the shared libwayland contract: ' + '; '.join(problems))
 
 
 def missing(directory):
@@ -127,6 +338,7 @@ def select(directory):
         raise ValueError(f'{directory}/locales is not a directory')
     if not os.access(directory / 'chrome', os.X_OK):
         raise ValueError('chrome is not executable')
+    check_shared_wayland(directory)
     return list(REQUIRED) + [name for name in OPTIONAL if (directory / name).exists()]
 
 
@@ -149,16 +361,28 @@ def is_elf(path):
         return handle.read(4) == b'\x7fELF'
 
 
+def elf_machine(path):
+    with path.open('rb') as handle:
+        header = handle.read(20)
+    if len(header) < 20 or header[:4] != b'\x7fELF':
+        return None
+    return int.from_bytes(header[18:20], 'little' if header[5] == 1 else 'big')
+
+
 def strippable(directory):
     return [directory / name for name in REQUIRED + OPTIONAL if name not in NEVER_STRIPPED and is_elf(directory / name)]
 
 
-def check_manifest(directory, key):
+def elf_files(directory):
+    return sorted(path for path in directory.rglob('*') if is_elf(path))
+
+
+def check_manifest(directory, key, cpu=TARGET_CPU):
     path = directory / 'manifest.json'
     if not path.is_file():
         raise ValueError('the engine archive holds no manifest.json')
     manifest = json.loads(path.read_text())
-    expected = {'format': MANIFEST_FORMAT, 'engine_key': key, 'target_os': TARGET_OS, 'target_cpu': TARGET_CPU}
+    expected = {'format': MANIFEST_FORMAT, 'engine_key': key, 'target_os': TARGET_OS, 'target_cpu': check_cpu(cpu)}
     wrong = [f'{key} is {manifest.get(key)!r}, not {value!r}' for key, value in expected.items() if manifest.get(key) != value]
     if wrong:
         raise ValueError('the engine manifest does not match: ' + '; '.join(wrong))
@@ -184,21 +408,22 @@ def check_member(member, root):
     raise ValueError(f'archive entry {name!r} is not a file, directory or link')
 
 
-def unpack(archive, into, key):
+def unpack(archive, into, key, cpu=TARGET_CPU):
+    root = archive_root(cpu)
     into.mkdir(parents=True, exist_ok=False)
     extract_filter = getattr(tarfile, 'data_filter', None)
     with tarfile.open(archive, 'r|xz') as packed:
         for member in packed:
-            check_member(member, ARCHIVE_ROOT)
+            check_member(member, root)
             if extract_filter is not None:
                 packed.extract(member, into, filter='data')
             else:
                 member.mode &= ~(stat.S_ISUID | stat.S_ISGID)
                 packed.extract(member, into)
-    engine = into / ARCHIVE_ROOT
+    engine = into / root
     if not engine.is_dir():
-        raise ValueError(f'the engine archive holds no {ARCHIVE_ROOT}/ directory')
-    check_manifest(engine, key)
+        raise ValueError(f'the engine archive holds no {root}/ directory')
+    check_manifest(engine, key, cpu)
     select(engine)
     return engine
 
@@ -218,7 +443,9 @@ def main():
     serving = commands.add_parser('serves', help='exit 0 when an engine dir is the published engine of an engine key: its manifest names the key, or the key\'s table row names the manifest\'s key as the one it was built under')
     serving.add_argument('--engine', type=pathlib.Path, required=True)
     serving.add_argument('--key', required=True)
-    serving.add_argument('--table', type=pathlib.Path, default=pathlib.Path(os.environ.get('ARDIACORE_PREBUILT_LINUX_TABLE') or pathlib.Path(__file__).resolve().parents[2] / 'packages/ardiacore/prebuilt-engines-linux.tsv'))
+    serving.add_argument('--table', type=pathlib.Path)
+    for command in (serving, unpacking):
+        command.add_argument('--cpu', choices=VALID_CPUS, default=TARGET_CPU)
     args = parser.parse_args()
     try:
         if args.command == 'list':
@@ -226,9 +453,12 @@ def main():
         elif args.command == 'copy':
             copy(args.source, args.destination)
         elif args.command == 'serves':
-            sys.exit(0 if serves(args.engine, args.key, args.table) else 1)
+            name = 'prebuilt-engines-linux-arm64.tsv' if args.cpu == 'arm64' else 'prebuilt-engines-linux.tsv'
+            default_table = HERE.parents[1] / 'packages' / 'ardiacore' / name
+            table = args.table or pathlib.Path(os.environ.get('ARDIACORE_PREBUILT_LINUX_TABLE') or default_table)
+            sys.exit(0 if serves(args.engine, args.key, table, args.cpu) else 1)
         else:
-            print(unpack(args.archive, args.into, args.key))
+            print(unpack(args.archive, args.into, args.key, args.cpu))
     except (ValueError, OSError, tarfile.TarError, lzma.LZMAError, EOFError, json.JSONDecodeError) as error:
         print(f'runtime_files.py: {error}', file=sys.stderr)
         sys.exit(1)

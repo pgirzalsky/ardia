@@ -1,12 +1,19 @@
 import { useEffect, type ReactNode } from "react";
+import { Platform } from "react-native";
 import { refreshDefaultBrowser, useDefaultBrowser } from "../../state/settings/defaultBrowser";
 import { offersDefaultBrowser } from "../../state/settings/settingsRules";
 import { useSyncEnabled, useSyncView } from "../../state/sync/hooks";
 import { syncedEngineName } from "../../state/sync/syncRules";
 import { showOnboardingFromSettings } from "../../state/onboarding/store";
-import { exportOpenTabs, setAppLinks, setArchiveInterval, setAutoOpenKeyboard, setSearchSuggestions, useEngines } from "../../state/settings/actions";
+import { exportOpenTabs, setAppLinks, setArchiveInterval, setAutoPictureInPicture, setKeepsPlaying, setMediaSkipSeconds, setMiniPlayer, setMiniPlayerEverySpace, setSearchSuggestions, useEngines } from "../../state/settings/actions";
+import { MEDIA_SKIP_CHOICES, type MediaSkipSeconds } from "../../state/settings/preferences";
+import { PICTURE_IN_PICTURE_COPY } from "../../state/media/copy";
+import { isSplit } from "../../state/tabs/spaces";
+import { useTabs } from "../../state/tabs/store";
 import { usePreferences } from "../../state/settings/hooks";
-import { popSettings, pushSettings, type SettingsRoute } from "../../state/settings/nav";
+import { setClearsDataOnExit } from "../../state/privacy/store";
+import { CLEAR_ON_EXIT_COPY } from "../../state/privacy/copy";
+import { popSettings, pushSettings, type SettingsCategory } from "../../state/settings/nav";
 import { AUTO_ARCHIVE_INTERVALS, autoArchiveTitle, type AutoArchiveInterval } from "../../state/tabs/tabModels";
 import { PHONE_SHARING_COPY } from "../../lib/telemetryCopy";
 import { TABS_STYLE_FOOTER } from "../../lib/appearance";
@@ -21,24 +28,23 @@ import { refreshPageSummariesEnabled, usePageSummariesEnabled } from "../../stat
 import { settingsTint, type SymbolName } from "../ui";
 import { CheckRow } from "./AppearancePage";
 import { Group, NavRow, PickerRow, SettingsPage, ToggleRow } from "./SettingsKit";
+import { visibleSettingsPaneGroups, type SettingsPanePage } from "./settingsRootPanes";
 import { useUpdateDot } from "../../state/appUpdate/store";
 
-type PanePage = Extract<SettingsRoute["page"], "general" | "tabs" | "appearance" | "search" | "siteSettings" | "experimental">;
-
-type PaneLook = { page: PanePage; title: string; icon: SymbolName; tint: string };
-
-export const SETTINGS_PANES: readonly PaneLook[] = [
-  { page: "general", title: "General", icon: "gearshapeFill", tint: settingsTint.neutral },
-  { page: "tabs", title: "Tabs", icon: "squareOnSquareFill", tint: settingsTint.orange },
-  { page: "appearance", title: "Appearance", icon: "circleLefthalfFill", tint: settingsTint.nightShade },
-  { page: "search", title: "Search", icon: "magnifyingglass", tint: settingsTint.blue },
-  { page: "siteSettings", title: "Site settings", icon: "globe", tint: settingsTint.bottomBar },
-  { page: "experimental", title: "Experimental", icon: "sparkles", tint: settingsTint.purple },
-];
+const PANE_ICONS: Record<SettingsPanePage, SymbolName> = {
+  general: "gearshapeFill",
+  passwords: "lockFill",
+  tabs: "squareOnSquareFill",
+  pictureInPicture: "video",
+  appearance: "circleLefthalfFill",
+  search: "magnifyingglass",
+  siteSettings: "globe",
+  experimental: "sparkles",
+};
 
 export const experimentalPaneOffered = () => browseForMeOffered() || pageSummaryChoiceOffered();
 
-const paneShown = (pane: PaneLook) => pane.page !== "experimental" || experimentalPaneOffered();
+const SKIP_LENGTHS = MEDIA_SKIP_CHOICES.map((choice) => ({ id: String(choice), title: PICTURE_IN_PICTURE_COPY.seconds(choice) }));
 
 const APP_LINKS = [
   { id: "ardia" as const, title: "Ardia" },
@@ -47,15 +53,19 @@ const APP_LINKS = [
 
 const INTERVALS = (Object.keys(AUTO_ARCHIVE_INTERVALS) as AutoArchiveInterval[]).map((id) => ({ id, title: autoArchiveTitle(id) }));
 
-export function SettingsPaneList() {
-  const panes = SETTINGS_PANES.filter(paneShown);
+export function SettingsPaneList({ sidebar, selected, onSelect }: { sidebar: boolean; selected: SettingsCategory | null; onSelect: (page: SettingsCategory) => void }) {
+  const groups = visibleSettingsPaneGroups(experimentalPaneOffered);
   const updateDot = useUpdateDot();
   return (
-    <Group>
-      {panes.map((pane, index) => (
-        <NavRow key={pane.page} title={pane.title} icon={pane.icon} tint={pane.tint} dot={pane.page === "general" && updateDot} divider={index < panes.length - 1} onPress={() => pushSettings({ page: pane.page })} />
+    <>
+      {groups.map((panes) => (
+        <Group key={panes[0]!.page}>
+          {panes.map((pane, index) => (
+            <NavRow key={pane.page} title={pane.title} icon={PANE_ICONS[pane.page]} tint={settingsTint[pane.tint]} dot={pane.page === "general" && updateDot} chevron={!sidebar} selected={sidebar ? pane.page === selected : undefined} divider={index < panes.length - 1} onPress={() => onSelect(pane.page)} />
+          ))}
+        </Group>
       ))}
-    </Group>
+    </>
   );
 }
 
@@ -72,6 +82,7 @@ export function GeneralPane() {
   const updateDot = useUpdateDot();
   const appLinks = useEngines((s) => s.appLinks);
   const sharing = useUsageSharing((s) => s.sharing);
+  const clearsOnExit = usePreferences((p) => p.clearsDataOnExit);
   const offersDefault = offersDefaultBrowser(useDefaultBrowser((s) => s.status));
   useEffect(() => {
     void refreshDefaultBrowser();
@@ -88,6 +99,7 @@ export function GeneralPane() {
       </Group>
       <Group header="Privacy">
         <NavRow title="Clear browsing data" detail="History, cookies and cached files." divider onPress={() => pushSettings({ page: "clearData" })} />
+        <ToggleRow title={CLEAR_ON_EXIT_COPY.title} detail={CLEAR_ON_EXIT_COPY.detail} value={clearsOnExit} divider onChange={setClearsDataOnExit} />
         <ToggleRow title={PHONE_SHARING_COPY.toggle} value={sharing} divider onChange={(on) => setUsageSharing(on, "settings")} />
         <NavRow title={PHONE_SHARING_COPY.whatsSent} onPress={() => pushSettings({ page: "whatsSent" })} />
       </Group>
@@ -120,10 +132,51 @@ export function TabsPane() {
   );
 }
 
+const AUTOMATIC_PICTURE_IN_PICTURE_OFFERED = Platform.OS === "android";
+
+export function PictureInPicturePane() {
+  const keepsPlaying = usePreferences((p) => p.keepsPlaying);
+  const miniPlayer = usePreferences((p) => p.miniPlayer);
+  const everySpace = usePreferences((p) => p.miniPlayerEverySpace);
+  const skip = usePreferences((p) => p.mediaSkipSeconds);
+  const automatic = usePreferences((p) => p.autoPictureInPicture);
+  const spaces = useTabs((s) => isSplit(s.spaces));
+  return (
+    <Pane title={PICTURE_IN_PICTURE_COPY.title}>
+      <Group footer={PICTURE_IN_PICTURE_COPY.keepsPlayingFooter}>
+        <ToggleRow title={PICTURE_IN_PICTURE_COPY.keepsPlaying} value={keepsPlaying} onChange={setKeepsPlaying} />
+      </Group>
+      {AUTOMATIC_PICTURE_IN_PICTURE_OFFERED ? (
+        <Group footer={PICTURE_IN_PICTURE_COPY.automaticFooter}>
+          <ToggleRow title={PICTURE_IN_PICTURE_COPY.automatic} value={automatic} onChange={setAutoPictureInPicture} />
+        </Group>
+      ) : null}
+      <Group footer={PICTURE_IN_PICTURE_COPY.miniPlayerFooter}>
+        <ToggleRow title={PICTURE_IN_PICTURE_COPY.miniPlayer} value={miniPlayer} onChange={setMiniPlayer} />
+      </Group>
+      {spaces && miniPlayer ? (
+        <Group footer={PICTURE_IN_PICTURE_COPY.everySpaceFooter}>
+          <ToggleRow title={PICTURE_IN_PICTURE_COPY.everySpace} value={everySpace} onChange={setMiniPlayerEverySpace} />
+        </Group>
+      ) : null}
+      <Group footer={PICTURE_IN_PICTURE_COPY.skipLengthFooter}>
+        <PickerRow
+          title={PICTURE_IN_PICTURE_COPY.skipLength}
+          options={SKIP_LENGTHS}
+          selected={String(skip)}
+          onSelect={(next) => {
+            const chosen = MEDIA_SKIP_CHOICES.find((choice) => String(choice) === next);
+            if (chosen) setMediaSkipSeconds(chosen as MediaSkipSeconds);
+          }}
+        />
+      </Group>
+    </Pane>
+  );
+}
+
 export function SearchPane() {
   const engineId = usePreferences((p) => p.searchEngineId);
   const suggestions = usePreferences((p) => p.searchSuggestions);
-  const keyboard = usePreferences((p) => p.autoOpensKeyboard);
   const engines = useEngines((s) => s.engines);
   const syncEnabled = useSyncEnabled();
   const synced = useSyncView().search;
@@ -133,9 +186,6 @@ export function SearchPane() {
       <Group header="Search engine">
         <NavRow title="Search engine" value={engineName} divider onPress={() => pushSettings({ page: "searchEngine" })} />
         <ToggleRow title="Search suggestions" detail="Suggestions from your search engine as you type." value={suggestions} onChange={setSearchSuggestions} />
-      </Group>
-      <Group header="New tabs">
-        <ToggleRow title="Auto-open keyboard" detail="Start typing as soon as Ardia opens." value={keyboard} onChange={setAutoOpenKeyboard} />
       </Group>
     </Pane>
   );

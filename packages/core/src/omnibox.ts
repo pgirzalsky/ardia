@@ -71,10 +71,22 @@ function matchHost(input: string): HostMatch | null {
   return isHostName(name) ? { authority, name, port } : null;
 }
 
-const JAVASCRIPT_URL = /^(?:view-source:)?javascript:/i;
+const JAVASCRIPT_URL = /^(?:view-source:[\u0000-\u0020]*)*javascript:/i;
+const DIRECT_JAVASCRIPT_URL = /^javascript:/i;
 const JAVASCRIPT_PREFIX = /^[\u0000-\u0020\u007f]*javascript:/i;
 
-export const isJavaScriptUrl = (url: string) => JAVASCRIPT_URL.test(url.replace(/^[\u0000-\u0020]+/, "").replace(/[\t\n\r]/g, ""));
+const cleanSchemePrefix = (url: string) => url.replace(/^[\u0000-\u0020]+/, "").replace(/[\t\n\r]/g, "");
+
+export const isJavaScriptUrl = (url: string) => JAVASCRIPT_URL.test(cleanSchemePrefix(url));
+
+export const isBookmarkletUrl = (url: string) => DIRECT_JAVASCRIPT_URL.test(cleanSchemePrefix(url));
+
+export function pageSuggestionAction(url: string, tabId: string | undefined, openInsteadOfSwitch: boolean): "block" | "switch" | "bookmarklet" | "open" {
+  if (isJavaScriptUrl(url) && !isBookmarkletUrl(url)) return "block";
+  if (tabId && !openInsteadOfSwitch) return "switch";
+  if (isBookmarkletUrl(url)) return "bookmarklet";
+  return "open";
+}
 
 export function withoutJavaScriptScheme(text: string): string {
   let out = text;
@@ -111,8 +123,17 @@ function spacedAddress(input: string): SpacedAddress | null {
   return { escaped: input.replace(/ /g, "%20"), certain };
 }
 
-const asciiLabel = (label: string) =>
-  /^[\x00-\x7f]*$/.test(label) ? label.replace(/[A-Z]+/g, (upper) => upper.toLowerCase()) : `xn--${punycodeEncode(Array.from(label.normalize("NFKC"), (c) => c.toLowerCase()).join(""))}`;
+const MAX_LABEL_BYTES = 63;
+const MAX_UTF16_UNITS_PER_FOLDED_POINT = 8;
+
+function asciiLabel(label: string): string {
+  if (/^[\x00-\x7f]*$/.test(label)) return label.replace(/[A-Z]+/g, (upper) => upper.toLowerCase());
+  if (label.length > MAX_LABEL_BYTES * MAX_UTF16_UNITS_PER_FOLDED_POINT) return label;
+  const folded = Array.from(label.normalize("NFKC"), (c) => c.toLowerCase());
+  if (folded.length > MAX_LABEL_BYTES) return label;
+  const encoded = `xn--${punycodeEncode(folded.join(""))}`;
+  return encoded.length > MAX_LABEL_BYTES ? label : encoded;
+}
 
 function addressKey(url: string): string {
   const m = /^([a-z][a-z0-9+.-]*):\/\/([^/?#]*)(.*)$/i.exec(url.trim());
@@ -126,6 +147,8 @@ function addressKey(url: string): string {
 }
 
 export const sameAddress = (a: string, b: string) => addressKey(a) === addressKey(b);
+
+export const asciiHostOf = (url: string) => hostOf(url).replace(/\.$/, "").split(".").map(asciiLabel).join(".");
 
 export function spacedAddressGuess(raw: string): string | null {
   const spaced = spacedAddress(raw.trim());

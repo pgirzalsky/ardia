@@ -48,7 +48,9 @@ function punycodeDecode(input: string): string | null {
     if (n > MAX_CODE_POINT || (n >= 0xd800 && n <= 0xdfff)) return null;
     output.splice(i++, 0, n);
   }
-  return String.fromCodePoint(...output);
+  let decoded = "";
+  for (const c of output) decoded += String.fromCodePoint(c);
+  return decoded;
 }
 
 export function punycodeEncode(input: string): string {
@@ -61,7 +63,8 @@ export function punycodeEncode(input: string): string {
   let delta = 0;
   let bias = INITIAL_BIAS;
   while (handled < points.length) {
-    const m = Math.min(...points.filter((c) => c >= n));
+    let m = MAX_CODE_POINT + 1;
+    for (const c of points) if (c >= n && c < m) m = c;
     delta += (m - n) * (handled + 1);
     n = m;
     for (const c of points) {
@@ -245,7 +248,7 @@ function labelSpoofReason(label: string, tld: string): SpoofReason | null {
     for (const { script, lookalikes, tlds } of WHOLE_SCRIPT_CONFUSABLES) {
       const letters = chars.filter((c) => script.test(c));
       if (!letters.length || !letters.every((c) => lookalikes.test(c))) continue;
-      const tldUsesScript = Array.from(unicodeTld).every((c) => script.test(c));
+      const tldUsesScript = unicodeTld.length > 0 && Array.from(unicodeTld).every((c) => script.test(c));
       if (!tlds.includes(tld) && !tldUsesScript) return "wholeScriptConfusable";
     }
     return null;
@@ -316,12 +319,18 @@ function similarTopDomain(host: string): string | null {
 
 const cache = new Map<string, string>();
 
+const tldOf = (labels: string[]) =>
+  [labels.length - 1, labels.length - 2]
+    .filter((at) => at > 0)
+    .map((at) => labels[at])
+    .find((label) => !!label) ?? "";
+
 export function displayHost(host: string): string {
   if (!/(^|\.)xn--/i.test(host)) return host;
   const cached = cache.get(host);
   if (cached !== undefined) return cached;
   const labels = host.toLowerCase().split(".");
-  const tld = labels[labels.length - 1] || labels[labels.length - 2] || "";
+  const tld = tldOf(labels);
   let changed = false;
   const shown = labels.map((label) => {
     const unicode = decodeLabel(label);
@@ -338,7 +347,7 @@ export function displayHost(host: string): string {
 
 export function hostSpoofReason(host: string): SpoofReason | null {
   const labels = host.toLowerCase().split(".");
-  const tld = labels[labels.length - 1] || "";
+  const tld = tldOf(labels);
   for (const label of labels) {
     if (!/^xn--/.test(label)) continue;
     const unicode = decodeLabel(label);

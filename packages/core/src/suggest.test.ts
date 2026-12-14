@@ -75,6 +75,29 @@ test("preventInline (after a deletion): no completion, and the search is first u
   assert.equal(typed("git", false).completion, "hub.com");
 });
 
+test("an exact action yields only to a shown inline page", () => {
+  const actions = [{ id: "show-status", title: "Command Line: Show Status", keywords: ["link"] }];
+  const url = "https://linkedin.com/";
+  const source = { tabs: [], history: [{ url, title: "LinkedIn", favicon: null, visits: 3, lastVisit: now }] };
+  const result = buildSuggestions("link", source, { now, actions });
+  assert.equal(result.completion, "edin.com");
+  assert.equal(rows(result.items)[0], url);
+  assert.ok(rows(result.items).slice(1).includes("action:show-status"));
+  for (const fallback of [
+    buildSuggestions("link", { tabs: [], history: [] }, { now, actions }),
+    buildSuggestions("link", source, { now, actions, preventInline: true }),
+  ]) {
+    assert.equal(rows(fallback.items)[0], "action:show-status");
+    assert.equal(fallback.completion, "");
+  }
+});
+
+test("no rows means no inline completion", () => {
+  const result = buildSuggestions("git", { tabs: [], history }, { now, limit: 0 });
+  assert.deepEqual(result.items, []);
+  assert.equal(result.completion, "");
+});
+
 test("a word of four letters or more lists up to four matching actions, a shorter one two", () => {
   const actions = [
     { id: "split:right", title: "Split View Side by Side" },
@@ -303,6 +326,20 @@ test("a typed or completed address opens, even when a tab has it open: the tab k
     const r = rows(buildSuggestions(typed, { tabs, history: hist }, { now }).items);
     assert.ok(r[0]!.startsWith("https://ugc.hekuto.dev/"), `${typed}: opens first, got ${r[0]}`);
     assert.ok(r.includes("tab:https://ugc.hekuto.dev/#grid"), `${typed}: still a switch-to-tab row`);
+  }
+});
+
+test("typed Chromium settings target Chromium, and Ardia settings stay native", () => {
+  const settings = [
+    ["chrome://settings", "chrome://settings"],
+    ["chrome://settings/privacy", "chrome://settings/privacy"],
+    ["ardia://settings", "ardia://settings"],
+    ["ardia://settings/privacy", "ardia://settings/privacy"],
+  ] as const;
+  for (const [typed, expected] of settings) {
+    const first = buildSuggestions(typed, { tabs: [], history: [] }, { now }).items[0];
+    assert.equal(first?.kind, "page", typed);
+    assert.equal(first.url, expected, typed);
   }
 });
 
@@ -810,6 +847,18 @@ test("two renamed tabs on one page take one leading slot, so a third matching ta
   const listed = rows(buildSuggestions("sprint board", { tabs, history: visited }, { now, preference: "search", remote: SPRINT_REMOTE }).items);
   const firstRemote = listed.findIndex((x) => x.startsWith("suggest:"));
   assert.ok(listed.indexOf(`tab:${url("other")}`) >= 0 && listed.indexOf(`tab:${url("other")}`) < firstRemote, listed.join(", "));
+});
+
+test("in a bar that opens a new tab, a matching open tab on the completed site comes before opening it again", () => {
+  const tabs = [{ id: "dc", url: "https://discord.com/channels/@me", title: "Discord | Friends", favicon: null }];
+  const visited = [...history, { url: "https://discord.com/channels/@me", title: "Discord | Friends", favicon: null, visits: 30, lastVisit: now - 9000 }];
+  for (const typed of ["disc", "Discord"]) {
+    const r = buildSuggestions(typed, { tabs, history: visited }, { now, switchToOpenTab: true });
+    assert.equal(rows(r.items)[0], "tab:https://discord.com/channels/@me", typed);
+    assert.equal(r.via?.[suggestionKey(r.items[0]!)], "matching_tab", typed);
+    assert.equal(r.completion, typed === "disc" ? "ord.com" : ".com", `${typed}: the completion stays`);
+    assert.equal(rows(buildSuggestions(typed, { tabs, history: visited }, { now }).items)[0], "https://discord.com/", `${typed}: the address bar still opens what it completed`);
+  }
 });
 
 test("a typed address switched to keeps its open_tab tag and the address as typed, even with a renamed tab on it", () => {

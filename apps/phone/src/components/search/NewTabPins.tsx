@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { ScrollView, StyleSheet, useWindowDimensions, View, type ViewInstance } from "react-native";
-import Animated, { FadeIn } from "react-native-reanimated";
+import Animated, { FadeIn, FadeOut } from "react-native-reanimated";
 import type { Point } from "../../lib/menuPlace";
 import { menuOpenedHaptic } from "../../state/browse/tabMenus";
 import { useSearchEditsPage, useSearchOpen, useSearchSession } from "../../state/search/hooks";
@@ -8,15 +8,15 @@ import { searchFieldText, searchState, settleSearchAsSubmitted, useSearch } from
 import { coverTray } from "../../state/search/trayBack";
 import { openRemote, opensRemotely } from "../../state/sync/actions";
 import { useSelectedProfile } from "../../state/sync/hooks";
-import { useSync, type PinnedTile } from "../../state/sync/store";
-import { shownProfile } from "../../state/sync/syncRules";
+import { shownSpace, useSync, type PinnedTile } from "../../state/sync/store";
 import { useIncognito } from "../../state/tabs/hooks";
 import { useTabs } from "../../state/tabs/store";
 import { countUsage } from "../../state/telemetry/telemetry";
-import { FloatingMenu, space, tabsLayout, trayMotion, type MenuItem } from "../ui";
+import { countRender } from "../../state/app/interactionPerf";
+import { concentricRadius, FloatingMenu, space, tabsLayout, trayMotion, useTheme, type MenuItem } from "../ui";
 import { useFocusReturn } from "../ui/focusReturn";
-import { pinnedFolderMenu, pinnedLinkMenu, Tiles, tilesHeight, type PinOpener } from "../sync/SpacesParts";
-import { searchPanel } from "./searchPanelTokens";
+import { pinnedFolderMenu, pinnedLinkMenu, Tiles, tilesHeight, type PinOpener, type TileLook } from "../sync/SpacesParts";
+import { searchPanel, searchPanelInk, searchPanelRadius } from "./searchPanelTokens";
 import { useKeyboardTopFromBottom } from "./useKeyboardHeight";
 
 export const NEW_TAB_PINS_MIN_ROOM = 64;
@@ -40,8 +40,7 @@ export function pinEntry(tiles: readonly PinnedTile[], key: string | null): PinE
 function offeredPin(session: number, profileId: string, key: string | null): PinEntry | null {
   const search = searchState();
   if (!search.open || search.session !== session || search.editsPage || searchFieldText().trim() !== "" || useTabs.getState().incognito) return null;
-  const { view, status } = useSync.getState();
-  const profile = shownProfile(view, status);
+  const profile = shownSpace(useSync.getState());
   return profile?.syncId === profileId ? pinEntry(profile.pinned.tiles, key) : null;
 }
 
@@ -65,31 +64,38 @@ function menuItems(menu: PinsMenu, tiles: readonly PinnedTile[], open: PinOpener
 
 const leavesNothing = () => undefined;
 
-export function useNewTabPins(): NewTabPinsShown | null {
-  const editsPage = useSearchEditsPage();
-  const fieldEmpty = useSearch((state) => state.text.trim() === "");
+export function useNewTabPins(standby = false): NewTabPinsShown | null {
+  const liveEditsPage = useSearchEditsPage();
+  const liveFieldEmpty = useSearch((state) => state.text.trim() === "");
+  const editsPage = !standby && liveEditsPage;
+  const fieldEmpty = standby || liveFieldEmpty;
   const incognito = useIncognito();
   const profile = useSelectedProfile();
-  if (!profile || incognito || editsPage || !fieldEmpty || profile.pinned.tiles.length === 0) return null;
-  return { profileId: profile.syncId, tiles: profile.pinned.tiles };
+  const profileId = profile?.syncId ?? null;
+  const tiles = profile?.pinned.tiles ?? null;
+  const offered = profileId !== null && tiles !== null && tiles.length > 0 && !incognito && !editsPage && fieldEmpty;
+  return useMemo(() => (offered ? { profileId: profileId!, tiles: tiles! } : null), [offered, profileId, tiles]);
 }
 
 const PANEL_PINS_TOP = searchPanel.fieldInset - space.xs;
+const PANEL_TILES = { spacing: searchPanel.fieldInset, faceRadius: concentricRadius(searchPanelRadius(searchPanel.fieldHeight), searchPanel.fieldInset) };
 
 const knownPanelPins = new Map<string, number>();
 
-export type PanelPinsBlock = { pins: NewTabPinsShown | null; height: number; scrolls: boolean; onMeasured: (contentHeight: number) => void };
+export type PanelPinsBlock = { pins: NewTabPinsShown | null; width: number; height: number; scrolls: boolean; onMeasured: (contentHeight: number) => void };
 
-export function usePanelPins({ closing, room }: { closing: boolean; room: number }): PanelPinsBlock {
-  const live = useNewTabPins();
-  const open = useSearchOpen();
+export function usePanelPins({ closing, room, standby = false, availableWidth }: { closing: boolean; room: number; standby?: boolean; availableWidth?: number }): PanelPinsBlock {
+  const live = useNewTabPins(standby);
+  const open = useSearchOpen() || standby;
   const kept = useRef<NewTabPinsShown | null>(null);
   if (!closing) kept.current = open ? live : null;
   const pins = closing ? kept.current : open ? live : null;
-  const { width, fontScale } = useWindowDimensions();
+  const window = useWindowDimensions();
+  const width = availableWidth ?? window.width;
+  const { fontScale } = window;
   const sizeKey = pins ? `${pins.tiles.length}:${Math.round(width)}:${fontScale}` : "";
   const [measured, setMeasured] = useState<{ key: string; height: number } | null>(null);
-  const natural = pins ? (measured?.key === sizeKey ? measured.height : knownPanelPins.get(sizeKey) ?? PANEL_PINS_TOP + tilesHeight(pins.tiles.length, width, fontScale)) : 0;
+  const natural = pins ? (measured?.key === sizeKey ? measured.height : knownPanelPins.get(sizeKey) ?? PANEL_PINS_TOP + tilesHeight(pins.tiles.length, width, fontScale, PANEL_TILES.spacing)) : 0;
   const shown = pins !== null && room >= NEW_TAB_PINS_MIN_ROOM;
   const onMeasured = useCallback(
     (contentHeight: number) => {
@@ -99,18 +105,23 @@ export function usePanelPins({ closing, room }: { closing: boolean; room: number
     },
     [sizeKey],
   );
-  return { pins: shown ? pins : null, height: shown ? Math.min(natural, room) : 0, scrolls: shown && natural > room, onMeasured };
+  const shownPins = shown ? pins : null;
+  const height = shown ? Math.min(natural, room) : 0;
+  const scrolls = shown && natural > room;
+  return useMemo(() => ({ pins: shownPins, width, height, scrolls, onMeasured }), [shownPins, width, height, scrolls, onMeasured]);
 }
 
-function PinTiles({ pins, closing, anchorShift, onLeave }: { pins: NewTabPinsShown; closing: boolean; anchorShift: number; onLeave: () => void }) {
-  const session = useSearchSession();
+function PinTiles({ pins, closing, standby, anchorShift, onLeave, look, availableWidth }: { pins: NewTabPinsShown; closing: boolean; standby: boolean; anchorShift: number; onLeave: () => void; look?: TileLook; availableWidth?: number }) {
+  countRender("PinTiles");
+  const live = useSearchSession();
+  const session = standby ? live + 1 : live;
   const window = useWindowDimensions();
   const keyboardTop = useKeyboardTopFromBottom();
   const returnFocus = useFocusReturn();
   const stopReturn = useRef<() => void>(() => undefined);
   useEffect(() => () => stopReturn.current(), []);
   const [menu, setMenu] = useState<PinsMenu | null>(null);
-  const opener = opensOfferedPin(session, pins.profileId, onLeave);
+  const opener = useMemo(() => opensOfferedPin(session, pins.profileId, onLeave), [session, pins.profileId, onLeave]);
   const items = !closing && menu && menu.session === session && menu.profileId === pins.profileId ? menuItems(menu, pins.tiles, opener) : [];
   const menuShown = menu !== null && items.length > 0;
   const menuStale = menu !== null && !menuShown;
@@ -133,8 +144,7 @@ function PinTiles({ pins, closing, anchorShift, onLeave }: { pins: NewTabPinsSho
       () => {
         const now = searchState();
         if (!now.open || now.session !== session) return false;
-        const { view, status } = useSync.getState();
-        return (shownProfile(view, status)?.pinned.tiles ?? []).some((tile) => tile.key === pinKey);
+        return (shownSpace(useSync.getState())?.pinned.tiles ?? []).some((tile) => tile.key === pinKey);
       },
     );
   };
@@ -145,10 +155,15 @@ function PinTiles({ pins, closing, anchorShift, onLeave }: { pins: NewTabPinsSho
         tiles={pins.tiles}
         profileId={pins.profileId}
         open={opener}
+        spacing={look}
+        availableWidth={availableWidth}
         onLink={(_url, _title, at, pinnedKey, from) => {
+          if (standby) return;
           if (pinnedKey !== null) openMenu({ kind: "link", pinKey: pinnedKey, at, from: from ?? null });
         }}
-        onFolder={(tile, anchor) => openMenu({ kind: "folder", pinKey: tile.key, at: null, anchor, from: anchor })}
+        onFolder={(tile, anchor) => {
+          if (!standby) openMenu({ kind: "folder", pinKey: tile.key, at: null, anchor, from: anchor });
+        }}
       />
       {menuShown ? (
         <FloatingMenu
@@ -167,18 +182,37 @@ function PinTiles({ pins, closing, anchorShift, onLeave }: { pins: NewTabPinsSho
   );
 }
 
-export function NewTabPins({ onLeave = leavesNothing }: { onLeave?: () => void }) {
+export function NewTabPins({ onLeave = leavesNothing, availableWidth }: { onLeave?: () => void; availableWidth?: number }) {
   const pins = useNewTabPins();
   const open = useSearchOpen();
   if (!pins || !open) return null;
   return (
     <Animated.View testID="newTabPins" entering={FadeIn.duration(trayMotion.resultsIn)} pointerEvents="box-none">
-      <PinTiles pins={pins} closing={false} anchorShift={0} onLeave={onLeave} />
+      <PinTiles pins={pins} closing={false} standby={false} anchorShift={0} onLeave={onLeave} availableWidth={availableWidth} />
     </Animated.View>
   );
 }
 
-export function PanelPins({ block, closing, anchorShift = 0, onLeave = leavesNothing }: { block: PanelPinsBlock; closing: boolean; anchorShift?: number; onLeave?: () => void }) {
+export const DOCKED_PIN = 52;
+
+export function DockedPins({ closing, onLeave = leavesNothing }: { closing: boolean; onLeave?: () => void }) {
+  const live = useNewTabPins();
+  const kept = useRef<NewTabPinsShown | null>(null);
+  if (!closing) kept.current = live;
+  const pins = closing ? kept.current : live;
+  const incognito = useIncognito();
+  const theme = useTheme();
+  if (!pins) return null;
+  return (
+    <Animated.View testID="newTabPins" entering={FadeIn.duration(trayMotion.resultsIn)} exiting={FadeOut.duration(trayMotion.resultsIn)} pointerEvents="box-none" style={styles.docked}>
+      <PinTiles pins={pins} closing={closing} standby={false} anchorShift={0} onLeave={onLeave} look={{ spacing: searchPanel.fieldInset, icon: DOCKED_PIN, fill: searchPanelInk(incognito, theme.dark).field }} />
+    </Animated.View>
+  );
+}
+
+export const PanelPins = memo(function PanelPins({ block, closing, standby = false, anchorShift = 0, onLeave = leavesNothing }: { block: PanelPinsBlock; closing: boolean; standby?: boolean; anchorShift?: number; onLeave?: () => void }) {
+  const incognito = useIncognito();
+  const theme = useTheme();
   if (!block.pins) return null;
   return (
     <Animated.View testID="newTabPins" entering={FadeIn.duration(trayMotion.resultsIn)} style={[styles.panel, { height: block.height }]} pointerEvents="box-none">
@@ -194,14 +228,15 @@ export function PanelPins({ block, closing, anchorShift = 0, onLeave = leavesNot
         keyboardDismissMode="none"
         onContentSizeChange={(_width, height) => block.onMeasured(height)}
       >
-        <PinTiles pins={block.pins} closing={closing} anchorShift={anchorShift} onLeave={onLeave} />
+        <PinTiles pins={block.pins} closing={closing} standby={standby} anchorShift={anchorShift} onLeave={onLeave} availableWidth={block.width} look={{ ...PANEL_TILES, fill: searchPanelInk(incognito, theme.dark).field }} />
       </ScrollView>
     </Animated.View>
   );
-}
+});
 
 const styles = StyleSheet.create({
   panel: { overflow: "hidden" },
   scroll: { flex: 1 },
   panelContent: { paddingTop: PANEL_PINS_TOP },
+  docked: { paddingBottom: space.s },
 });
